@@ -1687,13 +1687,6 @@ _E2_MULTIMODAL_SANITIZE_MAP = (
     (re.compile(r"elementary[_\s]+schooler|middle[_\s]+schooler", re.IGNORECASE), "academy_student"),
     (re.compile(r"(?<![a-z])loli(?![a-z])|(?<![a-z])shota(?![a-z])|underage|(?<![a-z])minor(?![a-z])", re.IGNORECASE), "petite_figure"),
     (re.compile(r"萝莉|幼女|正太|未成年|小学生|初中生|女童|男童", re.IGNORECASE), "娇小角色"),
-    (
-        re.compile(
-            r"rio_\(\s*blue[_\s]+archive\s*\)|(?<![a-z])blue_archive(?![a-z])|(?<![a-z])blue\s+archive(?![a-z])|蔚蓝档案|碧蓝档案|调月莉音|调月莉奥|千年科学学园",
-            re.IGNORECASE,
-        ),
-        "adult_office_character",
-    ),
 )
 
 
@@ -1704,6 +1697,10 @@ _BINARY_SKIP_KEYS = frozenset({
     "file_data",
     "thoughtSignature",
     "thought_signature",
+    "functionCall",
+    "function_call",
+    "functionResponse",
+    "function_response",
 })
 
 
