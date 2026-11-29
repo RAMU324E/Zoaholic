@@ -393,11 +393,21 @@ export function ChannelEditor({ state }: ChannelEditorProps) {
                       <UiSlot engine={formData.engine} slot="key_hint" data={null} element="div" className="text-xs text-muted-foreground" enabledPlugins={formData.preferences.enabled_plugins || []} />
                     </>
                   )}
-                  {formData.provider === 'ais-pg' && hasUiSlot(formData.engine, 'ais_pg_usage', formData.preferences.enabled_plugins) && (
-                    <UiSlot engine={formData.engine} slot="ais_pg_usage"
-                      data={formData.api_keys.map(k => balanceResults[k.key]?.extensions?.ais_pg_usage).find(value => value !== undefined)}
-                      element="div" className="rounded-md border p-2 text-xs text-muted-foreground" enabledPlugins={formData.preferences.enabled_plugins || []} />
-                  )}
+                  {formData.provider === 'ais-pg' && (() => {
+                    // 站点 CSP 禁止 blob: 脚本，插件 JS 插槽在线上加载不了，这里直接用 React 渲染。
+                    const usage = formData.api_keys.map(k => balanceResults[k.key]?.extensions?.ais_pg_usage).find(value => value !== undefined) as { name: string; count: number | null; models?: { model: string; count: number }[] }[] | null | undefined;
+                    if (usage === undefined) return null;
+                    // gemini-4-hydrogen -> 4h；不符合该格式就显示原名。
+                    const short = (model: string) => { const m = model.replace(/^gemini-/, '').match(/^([\d.]+)-([a-z])/i); return m ? m[1] + m[2].toLowerCase() : model; };
+                    return (
+                      <div className="rounded-md border p-2 text-xs text-muted-foreground space-y-0.5">
+                        <div className="font-medium text-foreground">今日使用次数（北京时间 15:00 重置）</div>
+                        {usage === null ? <div>暂不可用</div> : usage.map((row, i) => (
+                          <div key={i} className="flex justify-between gap-2"><span className="truncate">{row.name}</span><span className="font-mono whitespace-nowrap">{row.models?.length ? row.models.map(m => `${short(m.model)} ${m.count}`).join(' · ') + ' · ' : ''}{row.count ?? '暂不可用'}</span></div>
+                        ))}
+                      </div>
+                    );
+                  })()}
                   <div data-key-scroll className="space-y-2 max-h-64 overflow-y-auto pr-1" onClick={e => { if (e.target === e.currentTarget) setFocusedKeyIdx(null); }}>
                     {/* 修改原因：当 Key 数量达到 10 个时，完整行模式会让编辑抽屉过长且难以快速浏览状态。
                         修改方式：在原滚动容器内按数量阈值切换 RackGrid/RackCard；未达到阈值时把原完整行 map 原样保留在 else 分支。

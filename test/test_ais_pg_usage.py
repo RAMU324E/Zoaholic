@@ -33,7 +33,8 @@ def test_ais_pg_usage_through_balance_route(monkeypatch, case):
         if case == "401":
             return httpx.Response(401, json={"detail": "not for the browser"})
         return httpx.Response(200, json={"accounts": [
-            {"email": "one@example.test", "requestsCount": 7, "cookie": "not for the browser"},
+            {"email": "one@example.test", "requestsCount": 7, "cookie": "not for the browser",
+             "topModels": [{"model": "gemini-4-hydrogen", "count": 7}, {"model": 1, "count": 2}]},
             {"email": "two@example.test", "requestsCount": 0, "id": "not for the browser"},
         ]})
 
@@ -56,8 +57,8 @@ def test_ais_pg_usage_through_balance_route(monkeypatch, case):
             assert plugin.PLUGIN_NAME not in result
         else:
             assert result[plugin.PLUGIN_NAME] == ([
-                {"name": "one@example.test", "count": 7},
-                {"name": "two@example.test", "count": 0},
+                {"name": "one@example.test", "count": 7, "models": [{"model": "gemini-4-hydrogen", "count": 7}]},
+                {"name": "two@example.test", "count": 0, "models": []},
             ] if case == "ok" else None)
         assert "not for the browser" not in response.text
         assert len(calls) == (0 if case in {"no-key", "other"} else 1)

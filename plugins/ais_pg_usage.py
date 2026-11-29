@@ -58,9 +58,15 @@ async def _fetch_accounts(key):
             raise ValueError("Unexpected ais-pg account record")
         name = account.get("email")
         count = account.get("requestsCount")
+        models = account.get("topModels")
         rows.append({
             "name": name.strip() if isinstance(name, str) and name.strip() else f"账号 {index}",
             "count": count if type(count) is int and count >= 0 else None,
+            "models": [
+                {"model": m["model"], "count": m["count"]}
+                for m in (models if isinstance(models, list) else [])
+                if isinstance(m, dict) and isinstance(m.get("model"), str) and type(m.get("count")) is int
+            ],
         })
     return rows
 
