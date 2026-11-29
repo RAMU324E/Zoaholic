@@ -509,7 +509,13 @@ export function useChannelsCore(): UseChannelsCoreResult {
       // 目的：让手动查询按钮继续负责刷新数据，面板打开只负责读取缓存而不发起网络请求。
       const cacheKey = `zoaholic_balance_${formData.provider}`;
       try {
-        localStorage.setItem(cacheKey, JSON.stringify({ results, timestamp: Date.now() }));
+        // Account names and daily counts are live-only; keep them out of the persistent balance cache.
+        const cachedResults = Object.fromEntries(Object.entries(results).map(([key, value]) => {
+          if (value?.extensions?.ais_pg_usage === undefined) return [key, value];
+          const { ais_pg_usage: _liveUsage, ...extensions } = value.extensions;
+          return [key, { ...value, extensions }];
+        }));
+        localStorage.setItem(cacheKey, JSON.stringify({ results: cachedResults, timestamp: Date.now() }));
       } catch { /* localStorage 不可写时忽略，余额手动查询结果仍已显示 */ }
     }
     setBalanceLoading(false);
