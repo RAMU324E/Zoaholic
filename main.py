@@ -118,8 +118,11 @@ async def _do_compact_db(app):
     """执行 VACUUM INTO 压缩数据库（纯执行，不含条件判断）。"""
     global _last_compact_date
     import os, sqlite3
+    from db import get_sqlite_db_path
 
-    db_path = os.path.join(os.environ.get('DATA_DIR', 'data'), 'stats.db')
+    db_path = get_sqlite_db_path()
+    if not db_path or not os.path.exists(db_path):
+        return
     compact_path = db_path + '.compact'
     old_path = db_path + '.old'
     db_size_mb = os.path.getsize(db_path) / (1024 * 1024)
@@ -129,67 +132,59 @@ async def _do_compact_db(app):
     logger.info('[db_compact] 已挂起新请求')
 
     try:
+        from core.stats import _stats_buffer, db_semaphore
         # Step 2: 等待 stats buffer 消费完
-        try:
-            from core.stats import _stats_buffer
-            for _ in range(100):  # 最多等 10 秒
-                if len(_stats_buffer) == 0:
-                    break
-                await asyncio.sleep(0.1)
-        except ImportError:
-            pass
+        for _ in range(100):  # 最多等 10 秒
+            if len(_stats_buffer) == 0:
+                break
+            await asyncio.sleep(0.1)
 
-        # Step 3: VACUUM INTO
-        def do_vacuum_into():
-            if os.path.exists(compact_path):
-                os.remove(compact_path)
-            conn = sqlite3.connect(db_path)
-            conn.execute(f"VACUUM INTO '{compact_path}'")
-            conn.close()
+        # 获取 db_semaphore，确保正在执行的统计写入事务全部完成且压缩替换期间无并发写
+        async with db_semaphore:
+            # Step 3: VACUUM INTO
+            def do_vacuum_into():
+                if os.path.exists(compact_path):
+                    os.remove(compact_path)
+                conn = sqlite3.connect(db_path)
+                conn.execute("VACUUM INTO ?", (compact_path,))
+                conn.close()
 
-        await asyncio.to_thread(do_vacuum_into)
-        compact_size_mb = os.path.getsize(compact_path) / (1024 * 1024)
-        logger.info(f'[db_compact] VACUUM INTO 完成: {db_size_mb:.0f}MB -> {compact_size_mb:.0f}MB')
+            await asyncio.to_thread(do_vacuum_into)
+            compact_size_mb = os.path.getsize(compact_path) / (1024 * 1024)
+            logger.info(f'[db_compact] VACUUM INTO 完成: {db_size_mb:.0f}MB -> {compact_size_mb:.0f}MB')
 
-        # Step 4: 关闭数据库连接
-        try:
-            from db import close_db
+            # Step 4: 关闭数据库连接
+            from db import close_db, init_db
             await close_db()
-        except ImportError:
-            pass
 
-        # Step 5: 替换文件
-        def do_replace():
-            for suffix in ['', '-wal', '-shm']:
-                src = db_path + suffix
-                dst = old_path + suffix
-                if os.path.exists(src):
-                    os.rename(src, dst)
-            os.rename(compact_path, db_path)
+            # Step 5: 替换文件
+            def do_replace():
+                for suffix in ['', '-wal', '-shm']:
+                    src = db_path + suffix
+                    dst = old_path + suffix
+                    if os.path.exists(src):
+                        os.rename(src, dst)
+                os.rename(compact_path, db_path)
 
-        await asyncio.to_thread(do_replace)
+            await asyncio.to_thread(do_replace)
 
-        # Step 6: 重新打开数据库连接
-        try:
-            from db import init_db
+            # Step 6: 重新打开数据库连接
             await init_db()
-        except ImportError:
-            pass
 
-        # Step 7: 清理旧文件
-        def do_cleanup_old():
-            for suffix in ['', '-wal', '-shm']:
-                f = old_path + suffix
-                if os.path.exists(f):
-                    try:
-                        os.remove(f)
-                    except OSError:
-                        pass
+            # Step 7: 清理旧文件
+            def do_cleanup_old():
+                for suffix in ['', '-wal', '-shm']:
+                    f = old_path + suffix
+                    if os.path.exists(f):
+                        try:
+                            os.remove(f)
+                        except OSError:
+                            pass
 
-        await asyncio.to_thread(do_cleanup_old)
+            await asyncio.to_thread(do_cleanup_old)
 
-        _last_compact_date = datetime.now().date()
-        logger.info(f'[db_compact] 压缩完成，节省 {db_size_mb - compact_size_mb:.0f}MB')
+            _last_compact_date = datetime.now().date()
+            logger.info(f'[db_compact] 压缩完成，节省 {db_size_mb - compact_size_mb:.0f}MB')
 
     except Exception as e:
         logger.error(f'[db_compact] 压缩失败: {e}')
@@ -203,6 +198,8 @@ async def _do_compact_db(app):
                 logger.info('[db_compact] 已恢复旧数据库')
             if os.path.exists(compact_path):
                 os.remove(compact_path)
+            from db import init_db
+            await init_db()
         except Exception as re:
             logger.error(f'[db_compact] 恢复也失败了: {re}')
     finally:
@@ -1043,8 +1040,7 @@ async def health_check():
 @app.exception_handler(HTTPException)
 async def http_exception_handler(request: Request, exc: HTTPException):
     if exc.status_code == 404:
-        token = await get_api_key(request)
-        logger.error(f"404 Error: {exc.detail} api_key: {token}")
+        logger.error(f"404 Error: {exc.detail} path={request.url.path}")
     if isinstance(exc.detail, dict) and exc.detail.get("type") == "ip_blocked":
         # 修改原因：IP 黑名单命中需要返回需求指定的 error.type，而默认 403 会变成 permission_denied_error。
         # 修改方式：当依赖鉴权抛出的 detail 带有 type=ip_blocked 时，显式传入 error_type。
@@ -1060,47 +1056,63 @@ async def http_exception_handler(request: Request, exc: HTTPException):
 # 配置 CORS 中间件
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],  # 允许所有来源
-    allow_credentials=True,
-    allow_methods=["*"],  # 允许所有 HTTP 方法
-    allow_headers=["*"],  # 允许所有头部字段
+    allow_origins=["*"],
+    allow_credentials=False,
+    allow_methods=["*"],
+    allow_headers=["*"],
 )
 
 app.add_middleware(StatsMiddleware, debug=is_debug)
 
+DEFAULT_CONTENT_SECURITY_POLICY = (
+    "default-src 'self'; "
+    "script-src 'self'; "
+    "style-src 'self' 'unsafe-inline'; "
+    "img-src 'self' data: blob: https: http:; "
+    "font-src 'self' data:; "
+    "connect-src 'self' ws: wss: https: http:; "
+    "media-src 'self' data: blob: https: http:; "
+    "frame-src 'none'; "
+    "object-src 'none'; "
+    "base-uri 'self'; "
+    "frame-ancestors 'none'"
+)
+
+
 @app.middleware("http")
 async def ensure_config(request: Request, call_next):
     # 避免在 /v1 请求内进行自调用，防止递归卡死
-    if request.url.path.startswith("/v1"):
-        return await call_next(request)
+    if not request.url.path.startswith("/v1"):
+        if app and app.state.api_keys_db and not hasattr(app.state, "models_list"):
+            app.state.models_list = {}
+            for item in app.state.api_keys_db:
+                api_key_model_list = item.get("model", [])
+                for provider_rule in api_key_model_list:
+                    provider_name = provider_rule.split("/")[0]
+                    if is_local_api_key(provider_name) and provider_name in app.state.api_list:
+                        models_list = []
+                        try:
+                            headers = {
+                                "Authorization": f"Bearer {provider_name}"
+                            }
+                            port = int(os.getenv("PORT", "8000"))
+                            base_url = f"http://127.0.0.1:{port}/v1/models"
+                            async with app.state.client_manager.get_client(base_url) as client:
+                                response = await client.get(base_url, headers=headers)
+                                if response.status_code == 200:
+                                    models_data = response.json()
+                                    for model in models_data.get("data", []):
+                                        models_list.append(model["id"])
+                        except Exception as e:
+                            if str(e):
+                                logger.error(f"获取模型列表失败: {str(e)}")
+                        app.state.models_list[provider_name] = models_list
 
-    if app and app.state.api_keys_db and not hasattr(app.state, "models_list"):
-        app.state.models_list = {}
-        for item in app.state.api_keys_db:
-            api_key_model_list = item.get("model", [])
-            for provider_rule in api_key_model_list:
-                provider_name = provider_rule.split("/")[0]
-                if is_local_api_key(provider_name) and provider_name in app.state.api_list:
-                    models_list = []
-                    try:
-                        # 构建请求头
-                        headers = {
-                            "Authorization": f"Bearer {provider_name}"
-                        }
-                        # 发送GET请求获取模型列表
-                        base_url = "http://127.0.0.1:8000/v1/models"
-                        async with app.state.client_manager.get_client(base_url) as client:
-                            response = await client.get(base_url, headers=headers)
-                            if response.status_code == 200:
-                                models_data = response.json()
-                                # 将获取到的模型添加到models_list
-                                for model in models_data.get("data", []):
-                                    models_list.append(model["id"])
-                    except Exception as e:
-                        if str(e):
-                            logger.error(f"获取模型列表失败: {str(e)}")
-                    app.state.models_list[provider_name] = models_list
-    return await call_next(request)
+    response = await call_next(request)
+    response.headers.setdefault("Content-Security-Policy", DEFAULT_CONTENT_SECURITY_POLICY)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    return response
 
 
 # ModelRequestHandler 实例，将在应用生命周期中初始化
@@ -1114,7 +1126,7 @@ from fastapi.responses import FileResponse
 # 修改原因：Key Analytics 是前端独立路由，直接刷新页面时也应返回 SPA index.html。
 # 修改方式：把 /key-analytics 加入服务端 fallback 白名单。
 # 目的：避免浏览器刷新新增页面时落到静态文件 404。
-SPA_ROUTES = ["/channels", "/playground", "/admin", "/settings", "/logs", "/login"]
+SPA_ROUTES = ["/channels", "/playground", "/plugins", "/admin", "/settings", "/logs", "/backend-logs", "/workspace", "/login", "/setup"]
 
 # 缓存控制头：index.html 不缓存，静态资源（带 hash）长期缓存
 HTML_NO_CACHE_HEADERS = {"Cache-Control": "no-cache, no-store, must-revalidate", "Pragma": "no-cache", "Expires": "0"}

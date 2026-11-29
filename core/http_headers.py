@@ -2,6 +2,52 @@
 
 import os
 from typing import Any, Optional
+from ipaddress import ip_address, ip_network
+
+
+_DEFAULT_TRUSTED_PROXIES = (
+    ip_network("127.0.0.0/8"),
+    ip_network("10.0.0.0/8"),
+    ip_network("172.16.0.0/12"),
+    ip_network("192.168.0.0/16"),
+    ip_network("::1/128"),
+    ip_network("fc00::/7"),
+)
+_TRUSTED_PROXY_CACHE: tuple[str, bool, tuple[Any, ...]] | None = None
+
+
+def _is_trusted_proxy(peer_host: str | None) -> bool:
+    """检查直连上游节点是否位于受信任反代白名单网段内。"""
+    global _TRUSTED_PROXY_CACHE
+    if not peer_host or peer_host == "unknown":
+        return False
+    raw_env = (os.getenv("TRUSTED_PROXIES") or "").strip()
+    if _TRUSTED_PROXY_CACHE is None or _TRUSTED_PROXY_CACHE[0] != raw_env:
+        if raw_env == "*":
+            _TRUSTED_PROXY_CACHE = (raw_env, True, ())
+        elif raw_env.lower() in ("none", "false", "0"):
+            _TRUSTED_PROXY_CACHE = (raw_env, False, ())
+        elif raw_env:
+            nets = []
+            for item in raw_env.split(","):
+                item = item.strip()
+                if not item:
+                    continue
+                try:
+                    nets.append(ip_network(item, strict=False))
+                except ValueError:
+                    pass
+            _TRUSTED_PROXY_CACHE = (raw_env, False, tuple(nets))
+        else:
+            _TRUSTED_PROXY_CACHE = (raw_env, False, _DEFAULT_TRUSTED_PROXIES)
+    _, trust_all, trusted_nets = _TRUSTED_PROXY_CACHE
+    if trust_all:
+        return True
+    try:
+        addr = ip_address(peer_host.strip())
+    except ValueError:
+        return False
+    return any(addr in net for net in trusted_nets)
 
 
 # 迁移说明：
@@ -68,7 +114,7 @@ def apply_custom_headers(headers: dict, custom_headers: Optional[dict]) -> None:
 
 def extract_client_ip(headers: Any, fallback_host: str | None = None) -> str:
     """统一从请求头提取真实客户端 IP（默认 X-Forwarded-For 最右跳 > X-Real-IP > fallback；仅显式开启 TRUST_CF_CONNECTING_IP 时优先 CF-Connecting-IP）。"""
-    if headers is not None:
+    if headers is not None and (fallback_host is None or _is_trusted_proxy(fallback_host)):
         if os.getenv("TRUST_CF_CONNECTING_IP", "").strip().lower() in ("1", "true", "yes"):
             cf_ip = (headers.get("cf-connecting-ip") or "").strip()
             if cf_ip:

@@ -2830,7 +2830,7 @@ def _finalize_stat_metrics(
     }
 
 
-def _dashboard_sqlite_queries(has_any_filter: bool) -> dict[str, str]:
+def _dashboard_sqlite_queries(has_any_filter: bool, include_ttft: bool = False) -> dict[str, str]:
     heatmap_group = (
         "COALESCE(model, 'unknown') AS model, COALESCE(provider, 'unknown') AS provider, COALESCE(api_key, '') AS api_key,"
         if has_any_filter
@@ -2841,10 +2841,15 @@ def _dashboard_sqlite_queries(has_any_filter: bool) -> dict[str, str]:
         if has_any_filter
         else "GROUP BY day"
     )
+    dur_expr = (
+        "process_time"
+        if include_ttft
+        else "CASE WHEN first_response_time IS NOT NULL AND (process_time - first_response_time) >= 0.1 THEN (process_time - first_response_time) ELSE process_time END"
+    )
     return {
-        "ts": """
+        "ts": f"""
             SELECT
-                strftime({p_bucket}, timestamp, {p_tz}) AS bucket,
+                strftime({{p_bucket}}, timestamp, {{p_tz}}) AS bucket,
                 COALESCE(model, 'unknown') AS model,
                 COALESCE(provider, 'unknown') AS provider,
                 COALESCE(api_key, '') AS api_key,
@@ -2865,31 +2870,25 @@ def _dashboard_sqlite_queries(has_any_filter: bool) -> dict[str, str]:
                 SUM(CASE WHEN first_response_time > 0 THEN 1 ELSE 0 END) AS cnt_frt,
                 SUM(CASE WHEN completion_tokens > 0 AND process_time > 0 THEN completion_tokens ELSE 0 END) AS gen_comp_tokens,
                 SUM(CASE WHEN completion_tokens > 0 AND process_time > 0 THEN
-                    CASE WHEN first_response_time IS NOT NULL AND (process_time - first_response_time) >= 0.1
-                         THEN (process_time - first_response_time)
-                         ELSE process_time
-                    END
+                    {dur_expr}
                 ELSE 0 END) AS gen_duration
             FROM request_stats
-            WHERE timestamp >= {p_start} AND timestamp <= {p_end}
+            WHERE timestamp >= {{p_start}} AND timestamp <= {{p_end}}
             GROUP BY bucket, model, provider, COALESCE(api_key, '')
             ORDER BY bucket ASC
         """,
-        "lat": """
+        "lat": f"""
             SELECT COALESCE(model, 'unknown') AS model,
                    COALESCE(provider, 'unknown') AS provider,
                    COALESCE(api_key, '') AS api_key,
                    first_response_time,
                    CASE WHEN completion_tokens > 0 AND process_time > 0 THEN
                        CAST(completion_tokens AS REAL) / (
-                           CASE WHEN first_response_time IS NOT NULL AND (process_time - first_response_time) >= 0.1
-                                THEN (process_time - first_response_time)
-                                ELSE process_time
-                           END
+                           {dur_expr}
                        )
                    ELSE 0 END AS req_speed
             FROM request_stats
-            WHERE timestamp >= {p_start} AND timestamp <= {p_end}
+            WHERE timestamp >= {{p_start}} AND timestamp <= {{p_end}}
               AND (first_response_time > 0 OR (completion_tokens > 0 AND process_time > 0))
             ORDER BY timestamp DESC
             LIMIT 2000
@@ -2935,6 +2934,7 @@ async def get_dashboard_overview(
     recent_limit: int = Query(default=40, ge=10, le=200),
     include_heatmap: bool = True,
     force_refresh: bool = False,
+    include_ttft: bool = Query(default=False, description="Include first_response_time (TTFT) in TPS calculation"),
 ):
     """仪表盘全景统计端点：单次请求返回全套遥测卡片、多模式时序、渠道成功率、接口分布、最近请求、热力图与多维明细。"""
     if DISABLE_DATABASE:
@@ -3078,7 +3078,7 @@ async def get_dashboard_overview(
         return True
 
     bucket_fmt = "%Y-%m-%d %H:00" if granularity == "hour" else "%Y-%m-%d"
-    sql_templates = _dashboard_sqlite_queries(has_any_filter)
+    sql_templates = _dashboard_sqlite_queries(has_any_filter, include_ttft=include_ttft)
     heatmap_rows: list[Mapping[str, Any]] = []
     channel_rows: list[Mapping[str, Any]] = []
     endpoint_rows: list[Mapping[str, Any]] = []
@@ -3238,7 +3238,7 @@ async def get_dashboard_overview(
                     p_price = _safe_float(r.get("prompt_price"))
                     c_price = _safe_float(r.get("completion_price"))
                     ok_flag = 1 if _bool_from_db(r.get("success")) else 0
-                    gen_dur = (pt - frt) if (frt > 0 and (pt - frt) >= 0.1) else pt
+                    gen_dur = pt if include_ttft else ((pt - frt) if (frt > 0 and (pt - frt) >= 0.1) else pt)
 
                     g_key = (b_str, m_str, p_str, k_str)
                     g = ts_agg.get(g_key)
@@ -3575,7 +3575,7 @@ async def get_dashboard_overview(
         ctok = _safe_int(r.get("completion_tokens"))
         ptok = _safe_int(r.get("prompt_tokens"))
         ttok = _safe_int(r.get("total_tokens")) or (ptok + ctok)
-        gen_d = (pt - frt) if (frt > 0 and (pt - frt) >= 0.1) else pt
+        gen_d = pt if include_ttft else ((pt - frt) if (frt > 0 and (pt - frt) >= 0.1) else pt)
         ok_bool = _bool_from_db(r.get("success"))
         k_ident = _resolve_key_identity(r.get("api_key"), r.get("api_key_name"), r.get("api_key_group"))
         recent_list.append({
@@ -3662,6 +3662,7 @@ async def get_dashboard_overview(
         "success_rate": s_fin["success_rate"],
         "avg_speed_tok_s": round(avg_speed, 1),
         "peak_speed_tok_s": round(max(peak_bucket_speed, p95_speed), 1),
+        "include_ttft": include_ttft,
         "avg_process_time": s_fin["avg_process_time"],
         "avg_first_response_time": s_fin["avg_ttft"],
         "p90_first_response_time": round(p90_frt, 2),

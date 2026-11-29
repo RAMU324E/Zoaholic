@@ -167,6 +167,13 @@ def _filter_passthrough_headers(original_headers: Optional[Dict[str, str]],
         }
 
     keep_extra, strip_extra = _passthrough_scrub_preferences(provider)
+    conn_nominated = set()
+    for hk, hv in (original_headers or {}).items():
+        if str(hk).lower() == "connection" and isinstance(hv, str):
+            for tok in hv.split(","):
+                t = tok.strip().lower()
+                if t and t not in {"connection", "keep-alive", "close"}:
+                    conn_nominated.add(t)
 
     result: Dict[str, Any] = {}
     for k, v in (original_headers or {}).items():
@@ -177,6 +184,8 @@ def _filter_passthrough_headers(original_headers: Optional[Dict[str, str]],
             continue
         if name in keep_extra:
             result[k] = v
+            continue
+        if name in conn_nominated:
             continue
         if name in _PASSTHROUGH_PROTECTED_EXACT or name.startswith(_PASSTHROUGH_PROTECTED_PREFIXES):
             result[k] = v

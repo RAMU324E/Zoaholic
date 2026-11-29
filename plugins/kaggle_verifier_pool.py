@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import json
 import os
 import random
@@ -58,6 +59,7 @@ DEFAULT_STATE_FILE = os.environ.get("KAGGLE_STATE_FILE", "/home/data/kaggle_veri
 TOKEN_TTL_SECONDS = int(11.5 * 3600)   # 11.5h 保守有效期（官方 12h）
 RENEW_AHEAD_SECONDS = 30 * 60          # 距到期 <30 分钟触发续签
 DEFAULT_COOLDOWN_SECONDS = 6 * 3600    # 无官方 refillTime 时默认冷却 6 小时
+TRANSIENT_FAILURE_COOLDOWN_SECONDS = 15 * 60  # 瞬时超时/5xx 误踢仅短冷却 15 分钟
 
 PARAMS_SCHEMA = [
     {
@@ -102,6 +104,16 @@ PARAMS_SCHEMA = [
         "serialize": "key_value",
     },
     {
+        "key": "active_slots",
+        "label": "同时活跃主卡数 (多并发轮询)",
+        "type": "number",
+        "min": 1,
+        "max": 8,
+        "default": 1,
+        "hint": "高并发场景可设为 3~4，并发请求轮询分发到多张活跃卡，降低单卡预扣冲突与排队超时",
+        "serialize": "key_value",
+    },
+    {
         "key": "rotate_nonce",
         "label": "强制换卡触发号",
         "type": "text",
@@ -137,6 +149,8 @@ _state_lock = asyncio.Lock()
 _bg_mint_task: Optional[asyncio.Task] = None
 _cached_state: Optional[Dict[str, Any]] = None
 _last_proxy: Dict[str, Any] = {"url": None, "require": False}
+_rr_counter: int = 0
+_slot_consecutive_failures: Dict[str, int] = {}
 
 
 def _refresh_proxy_state(provider: Optional[Dict[str, Any]]) -> None:
@@ -145,31 +159,99 @@ def _refresh_proxy_state(provider: Optional[Dict[str, Any]]) -> None:
     try:
         from core.utils import is_warp_only_provider, resolve_provider_proxy
         if is_warp_only_provider(provider):
-            _last_proxy.update(url=resolve_provider_proxy(provider), require=True)
-        else:
+            proxy_url = resolve_provider_proxy(provider)
+            _last_proxy.update(url=proxy_url, require=True)
+            st = _cached_state
+            if isinstance(st, dict) and st.get("proxy_config") != {"url": proxy_url, "require": True}:
+                st["proxy_config"] = {"url": proxy_url, "require": True}
+                _save_state(st)
+        elif isinstance(provider.get("preferences"), dict) and "enabled_plugins" in provider["preferences"]:
             _last_proxy.update(url=None, require=False)
+            st = _cached_state
+            if isinstance(st, dict) and st.get("proxy_config"):
+                st["proxy_config"] = {"url": None, "require": False}
+                _save_state(st)
     except ImportError:
-        _last_proxy.update(url=None, require=False)
+        pass
     except Exception as exc:
         logger.warning(f"[{PLUGIN_NAME}] proxy resolve failed: {exc}")
 
 
-def _proxy_ctx(provider: Optional[Dict[str, Any]]):
-    url: Any = None
-    require = False
+def _resolve_effective_proxy(provider: Optional[Dict[str, Any]]) -> Tuple[Optional[str], bool]:
+    if not isinstance(provider, dict):
+        try:
+            from core.middleware import request_info
+            info_prov = (request_info.get() or {}).get("provider")
+            if isinstance(info_prov, dict):
+                provider = info_prov
+        except Exception:
+            pass
     try:
         if isinstance(provider, dict):
             from core.utils import is_warp_only_provider, resolve_provider_proxy
             if is_warp_only_provider(provider):
-                url, require = resolve_provider_proxy(provider), True
+                return resolve_provider_proxy(provider), True
     except ImportError:
         pass
-    if not require and _last_proxy.get("require"):
-        url, require = _last_proxy.get("url"), True
+    if _last_proxy.get("require") and _last_proxy.get("url"):
+        return str(_last_proxy["url"]), True
+    if isinstance(_cached_state, dict):
+        pc = _cached_state.get("proxy_config")
+        if isinstance(pc, dict) and pc.get("require") and pc.get("url"):
+            _last_proxy.update(url=pc["url"], require=True)
+            return str(pc["url"]), True
+    else:
+        try:
+            p = Path(DEFAULT_STATE_FILE)
+            if p.is_file():
+                pc = (json.loads(p.read_text(encoding="utf-8")) or {}).get("proxy_config")
+                if isinstance(pc, dict) and pc.get("require") and pc.get("url"):
+                    _last_proxy.update(url=pc["url"], require=True)
+                    return str(pc["url"]), True
+        except Exception:
+            pass
+    return None, False
+
+
+def _proxy_ctx(provider: Optional[Dict[str, Any]]):
+    url, require = _resolve_effective_proxy(provider)
     if require:
         from core.http import proxy_context
         return proxy_context(url, require_proxy=True)
     return nullcontext()
+
+
+def _make_pool_client(provider: Optional[Dict[str, Any]], timeout: float = 15.0) -> httpx.AsyncClient:
+    """Create httpx.AsyncClient with proxy transport explicitly bound when warp_only is active."""
+    url, require = _resolve_effective_proxy(provider)
+    kwargs: Dict[str, Any] = {"timeout": timeout}
+    if require:
+        if not url:
+            raise httpx.ProxyError(f"[{PLUGIN_NAME}] warp_only required but proxy URL missing; direct connection blocked")
+        from core.utils import get_proxy
+        kwargs = get_proxy(url, kwargs)
+    return httpx.AsyncClient(**kwargs)
+
+
+async def _verify_token_on_gateway(client: httpx.AsyncClient, verifier_token: str) -> Tuple[bool, str]:
+    """Verify minted kaggleweb token works from current exit IP before admitting to active/standby."""
+    try:
+        resp = await client.post(
+            "https://mp-staging.kaggle.net/models/genai/v1/models/gemini-4-hydrogen:generateContent",
+            headers={"Content-Type": "application/json", "x-goog-api-key": verifier_token},
+            json={"contents": [{"role": "user", "parts": [{"text": "ping"}]}], "generationConfig": {"maxOutputTokens": 1}},
+        )
+        if resp.status_code == 200:
+            return True, "ok"
+        txt = resp.text[:300]
+        if resp.status_code in (401, 403) and "ip address" in txt.lower():
+            return False, f"ip_mismatch({resp.status_code}): {txt}"
+        if resp.status_code in (401, 403):
+            return False, f"auth_rejected({resp.status_code}): {txt}"
+        return True, f"non_auth_status({resp.status_code})"
+    except Exception as exc:
+        logger.warning(f"[{PLUGIN_NAME}] gateway ping inconclusive ({type(exc).__name__}: {exc}); keeping token")
+        return True, "ping_network_err"
 
 
 def parse_options(raw_options: Any) -> Dict[str, Any]:
@@ -178,6 +260,7 @@ def parse_options(raw_options: Any) -> Dict[str, Any]:
         "pick_order": "random",
         "max_tokens_cap": 65536,
         "min_quota": 1.5,
+        "active_slots": 1,
         "rotate_nonce": "0",
     }
     if isinstance(raw_options, dict):
@@ -200,6 +283,10 @@ def parse_options(raw_options: Any) -> Dict[str, Any]:
         cfg["min_quota"] = max(0.1, float(cfg["min_quota"]))
     except Exception:
         cfg["min_quota"] = 1.5
+    try:
+        cfg["active_slots"] = max(1, min(8, int(float(cfg["active_slots"]))))
+    except Exception:
+        cfg["active_slots"] = 1
     cfg["pin_key"] = str(cfg.get("pin_key") or "").strip()
     po = str(cfg.get("pick_order") or "random").strip().lower()
     cfg["pick_order"] = po if po in ("random", "reverse", "forward") else "random"
@@ -416,6 +503,46 @@ def _pool_counts(creds: List[str], state: Dict[str, Any], now: Optional[float] =
     }
 
 
+def _get_actives(state: Dict[str, Any]) -> List[Dict[str, Any]]:
+    raw = state.get("actives")
+    if isinstance(raw, list):
+        out = [s for s in raw if isinstance(s, dict)]
+        if out:
+            return out
+    act = state.get("active")
+    return [act] if isinstance(act, dict) else []
+
+
+def _set_actives(state: Dict[str, Any], actives: List[Dict[str, Any]]) -> None:
+    dedup: List[Dict[str, Any]] = []
+    seen_toks = set()
+    seen_kgats = set()
+    for s in actives:
+        if not isinstance(s, dict):
+            continue
+        tok = str(s.get("verifier_token") or "").strip()
+        kg = str(s.get("kgat") or "").strip()
+        if (tok and tok in seen_toks) or (kg and kg in seen_kgats):
+            continue
+        if tok:
+            seen_toks.add(tok)
+        if kg:
+            seen_kgats.add(kg)
+        dedup.append(s)
+    state["actives"] = dedup
+    state["active"] = dedup[0] if dedup else None
+
+
+def _normalize_exclude_kgats(exclude_kgat: Any) -> set:
+    if not exclude_kgat:
+        return set()
+    if isinstance(exclude_kgat, str):
+        return {exclude_kgat}
+    if isinstance(exclude_kgat, (set, list, tuple)):
+        return {str(x) for x in exclude_kgat if x}
+    return set()
+
+
 def _load_state(kgat_keys: List[str], seed_tokens: List[str]) -> Dict[str, Any]:
     global _cached_state
     if _cached_state is not None:
@@ -429,6 +556,7 @@ def _load_state(kgat_keys: List[str], seed_tokens: List[str]) -> Dict[str, Any]:
                 data["exhausted_kgats"] = _normalize_cooldowns(data.get("exhausted_kgats"))
                 if not isinstance(data.get("invalid_keys"), dict):
                     data["invalid_keys"] = {}
+                _set_actives(data, _get_actives(data))
                 _cached_state = data
                 return _cached_state
         except Exception as exc:
@@ -460,6 +588,7 @@ def _load_state(kgat_keys: List[str], seed_tokens: List[str]) -> Dict[str, Any]:
 
     _cached_state = {
         "active": active_slot,
+        "actives": [active_slot] if active_slot else [],
         "standby": standby_slot,
         "cursor_index": None,
         "rotate_nonce": "0",
@@ -505,12 +634,15 @@ def _build_provider_api_entries(state: Dict[str, Any], creds: Optional[List[str]
 
     api_list: List[str] = []
     labels: Dict[str, str] = {}
-    act = state.get("active")
+    actives = _get_actives(state)
     sb = state.get("standby")
-    if isinstance(act, dict) and act.get("verifier_token"):
-        tok = str(act["verifier_token"]).strip()
-        api_list.append(tok)
-        labels[tok] = _format_key_label("主卡", act, pool_tag)
+    for idx_pos, act in enumerate(actives, start=1):
+        if isinstance(act, dict) and act.get("verifier_token"):
+            tok = str(act["verifier_token"]).strip()
+            if tok and tok not in labels:
+                api_list.append(tok)
+                prefix = "主卡" if len(actives) == 1 else f"主卡{idx_pos}"
+                labels[tok] = _format_key_label(prefix, act, pool_tag if idx_pos == 1 else "")
     if isinstance(sb, dict) and sb.get("verifier_token"):
         tok = str(sb["verifier_token"]).strip()
         if tok not in labels:
@@ -526,8 +658,10 @@ def _sync_state_to_runtime_provider(state: Dict[str, Any]) -> None:
         if not api_list:
             return
         from core.plugins.interceptors import parse_enabled_plugins
-        from main import get_app
-        app = get_app()
+        import main as main_mod
+        app = getattr(main_mod, "app", None)
+        if app is None:
+            return
         cfg = getattr(app.state, "config", None) or {}
         changed = False
         for p in cfg.get("providers") or []:
@@ -718,10 +852,28 @@ def sanity_bench_check(llm) -> None:
 sanity_bench_check.run(kbench.llm)
 """
     with _proxy_ctx(provider):
-        async with httpx.AsyncClient(timeout=30.0) as client:
+        async with _make_pool_client(provider, timeout=30.0) as client:
             ok, rem_quota, raw_quota = await check_kaggle_quota(client, cred)
             if not ok:
                 return None, 0.0, raw_quota
+
+            # Record pre-existing run IDs so we never accidentally pick a stale run minted from an older IP!
+            owner_slug = _cred_owner_slug(cred)
+            pre_locator: Dict[str, Any] = {"taskSlug": slug}
+            if owner_slug:
+                pre_locator["ownerSlug"] = owner_slug
+            _, pre_rresp = await _kaggle_rpc(
+                client,
+                cred,
+                "benchmarks.BenchmarkTasksApiService",
+                "ListBenchmarkTaskRuns",
+                {"taskSlug": pre_locator},
+            )
+            old_run_ids = {
+                r.get("id")
+                for r in (pre_rresp.get("runs", []) if isinstance(pre_rresp, dict) else [])
+                if isinstance(r, dict) and r.get("id") is not None
+            }
 
             st, resp = await _kaggle_rpc(
                 client,
@@ -735,7 +887,6 @@ sanity_bench_check.run(kbench.llm)
                 return None, rem_quota, resp
 
             # Basic Auth 账号调 GetBenchmarkTask / ListBenchmarkTaskRuns 必须带 ownerSlug
-            owner_slug = _cred_owner_slug(cred)
             if isinstance(resp, dict) and isinstance(resp.get("slug"), dict):
                 owner_slug = resp["slug"].get("ownerSlug") or owner_slug
             slug_Locator: Dict[str, Any] = {"taskSlug": slug}
@@ -757,47 +908,61 @@ sanity_bench_check.run(kbench.llm)
                     if "COMPLETED" in cstate or "ERRORED" in cstate:
                         break
 
-                _, rresp = await _kaggle_rpc(
-                    client,
-                    cred,
-                    "benchmarks.BenchmarkTasksApiService",
-                    "ListBenchmarkTaskRuns",
-                    {"taskSlug": slug_Locator},
-                )
-                runs = rresp.get("runs", []) if isinstance(rresp, dict) else []
-                for run in runs:
-                    rid = run.get("id")
-                    _, logs = await _kaggle_rpc(
+                for _poll_logs in range(6):
+                    _, rresp = await _kaggle_rpc(
                         client,
                         cred,
                         "benchmarks.BenchmarkTasksApiService",
-                        "GetBenchmarkTaskRunLogs",
-                        {"runId": rid},
+                        "ListBenchmarkTaskRuns",
+                        {"taskSlug": slug_Locator},
                     )
-                    if isinstance(logs, list):
-                        stdout_text = "".join(
-                            x.get("data", "") for x in logs if isinstance(x, dict) and x.get("stream_name") == "stdout"
+                    runs = rresp.get("runs", []) if isinstance(rresp, dict) else []
+                    # Strictly prefer fresh runs created by THIS CreateBenchmarkTask call
+                    fresh_runs = [r for r in runs if isinstance(r, dict) and r.get("id") not in old_run_ids]
+                    ordered_runs = fresh_runs if fresh_runs else runs
+                    for run in ordered_runs:
+                        rid = run.get("id")
+                        _, logs = await _kaggle_rpc(
+                            client,
+                            cred,
+                            "benchmarks.BenchmarkTasksApiService",
+                            "GetBenchmarkTaskRunLogs",
+                            {"runId": rid},
                         )
-                    else:
-                        stdout_text = str(logs)
-                    if "VERIFIER_JSON_START:" in stdout_text:
-                        seg = stdout_text.split("VERIFIER_JSON_START:", 1)[1].split(":VERIFIER_JSON_END", 1)[0]
-                        arr = json.loads(seg)
-                        if isinstance(arr, list) and len(arr) >= 2:
-                            item = arr[1]
-                            tok = (
-                                item["apiKey"]
-                                if isinstance(item, dict) and "apiKey" in item
-                                else (item["key"] if isinstance(item, dict) and "key" in item else item)
+                        if isinstance(logs, list):
+                            stdout_text = "".join(
+                                x.get("data", "") for x in logs if isinstance(x, dict) and x.get("stream_name") == "stdout"
                             )
-                            if isinstance(tok, dict):
-                                tok = next(
-                                    (v for v in tok.values() if isinstance(v, str) and v.startswith("kaggleweb:")),
-                                    str(tok),
-                                )
-                            if isinstance(tok, str) and tok.startswith("kaggleweb:"):
-                                verifier_token = tok
+                        else:
+                            stdout_text = str(logs)
+                        if "VERIFIER_JSON_START:" in stdout_text:
+                            seg = stdout_text.split("VERIFIER_JSON_START:", 1)[1].split(":VERIFIER_JSON_END", 1)[0]
+                            arr = json.loads(seg)
+                            if isinstance(arr, list):
+                                # Check allkaggleweb candidates in arr (preferring index 1 then others) and verify against gateway IP!
+                                items_order = ([arr[1]] + [x for idx_a, x in enumerate(arr) if idx_a != 1]) if len(arr) >= 2 else list(arr)
+                                for item in items_order:
+                                    tok = (
+                                        item["apiKey"]
+                                        if isinstance(item, dict) and "apiKey" in item
+                                        else (item["key"] if isinstance(item, dict) and "key" in item else item)
+                                    )
+                                    if isinstance(tok, dict):
+                                        tok = next(
+                                            (v for v in tok.values() if isinstance(v, str) and v.startswith("kaggleweb:")),
+                                            str(tok),
+                                        )
+                                    if isinstance(tok, str) and tok.startswith("kaggleweb:"):
+                                        usable, ping_reason = await _verify_token_on_gateway(client, tok)
+                                        if usable:
+                                            verifier_token = tok
+                                            break
+                                        logger.warning(f"[{PLUGIN_NAME}] candidate token failed gateway IP check ({ping_reason}); trying next")
+                            if verifier_token:
                                 break
+                    if verifier_token or fresh_runs:
+                        break
+                    await asyncio.sleep(3.0)
             finally:
                 await _kaggle_rpc(
                     client,
@@ -842,14 +1007,15 @@ def _candidate_order(
     kgat_keys: List[str],
     state: Dict[str, Any],
     opts: Dict[str, Any],
-    exclude_kgat: str = "",
+    exclude_kgat: Any = "",
 ) -> List[Tuple[int, str]]:
     total = len(kgat_keys)
     if total == 0:
         return []
+    excluded = _normalize_exclude_kgats(exclude_kgat)
     pinned = _resolve_pinned_kgat(kgat_keys, opts.get("pin_key", ""))
     ordered: List[Tuple[int, str]] = []
-    if pinned and pinned[1] != exclude_kgat:
+    if pinned and pinned[1] not in excluded:
         ordered.append(pinned)
 
     order_mode = opts.get("pick_order") or "random"
@@ -870,15 +1036,22 @@ def _candidate_order(
             indices = indices[pos:] + indices[:pos]
 
     now = time.time()
+    kgat_ordered: List[Tuple[int, str]] = []
+    basic_ordered: List[Tuple[int, str]] = []
     for idx in indices:
         k = kgat_keys[idx - 1]
-        if k == exclude_kgat:
+        if k in excluded:
             continue
         if any(k == existing_k for _, existing_k in ordered):
             continue
         if _is_in_cooldown(k, state, now):
             continue
-        ordered.append((idx, k))
+        if k.startswith("KGAT_"):
+            kgat_ordered.append((idx, k))
+        else:
+            basic_ordered.append((idx, k))
+    ordered.extend(kgat_ordered)
+    ordered.extend(basic_ordered)
     return ordered
 
 
@@ -886,13 +1059,13 @@ async def _mint_from_candidates(
     kgat_keys: List[str],
     state: Dict[str, Any],
     opts: Dict[str, Any],
-    exclude_kgat: str = "",
+    exclude_kgat: Any = "",
     provider: Optional[Dict[str, Any]] = None,
 ) -> Optional[Dict[str, Any]]:
     candidates = _candidate_order(kgat_keys, state, opts, exclude_kgat=exclude_kgat)
     min_quota = float(opts.get("min_quota") or 1.5)
     with _proxy_ctx(provider):
-        async with httpx.AsyncClient(timeout=15.0) as client:
+        async with _make_pool_client(provider, timeout=15.0) as client:
             for idx, cred in candidates:
                 ok, rem, raw_q = await check_kaggle_quota(client, cred)
                 if not ok:
@@ -923,6 +1096,7 @@ async def _mint_from_candidates(
                         "kgat": cred,
                         "index": idx,
                         "minted_at": now,
+                        "last_ip_check_at": now,
                         "expires_at": now + TOKEN_TTL_SECONDS,
                         "quota_remaining": rem2,
                         "quota_daily": q_details.get("daily_remaining", rem2),
@@ -934,54 +1108,102 @@ async def _mint_from_candidates(
     return None
 
 
+def _pack_exclude_arg(kgats: set) -> Any:
+    cleaned = {str(k) for k in kgats if k}
+    if not cleaned:
+        return ""
+    if len(cleaned) == 1:
+        return next(iter(cleaned))
+    return cleaned
+
+
 async def _ensure_pool_Task(
     kgat_keys: List[str],
     seed_tokens: List[str],
     opts: Dict[str, Any],
     provider: Optional[Dict[str, Any]] = None,
+    foreground_only: bool = False,
 ) -> None:
-    """Background task to keep active + standby populated and renewed."""
+    """Background task to keep active slots + standby populated and renewed."""
     async with _state_lock:
         state = _load_state(kgat_keys, seed_tokens)
         now = time.time()
-        active = state.get("active")
+        pinned = _resolve_pinned_kgat(kgat_keys, opts.get("pin_key", ""))
+        target_slots = 1 if pinned else max(1, int(opts.get("active_slots") or 1))
+        actives = [s for s in _get_actives(state) if _slot_valid(s, now)]
+        if pinned:
+            actives = [s for s in actives if s.get("kgat") == pinned[1]][:1]
+        elif len(actives) > target_slots:
+            actives = actives[:target_slots]
         standby = state.get("standby")
+        dirty = len(actives) != len(_get_actives(state))
 
-        # 1. If active is missing or expired, promote standby if valid
-        if not _slot_valid(active, now) and _slot_valid(standby, now):
-            logger.info(f"[{PLUGIN_NAME}] promoting standby key #{standby.get('index')} to active")
-            state["active"] = standby
-            state["standby"] = None
-            active = state["active"]
-            standby = None
+        # 1. If active slots are below target, promote standby if valid and distinct
+        active_kgats = {str(s.get("kgat") or "") for s in actives if s.get("kgat")}
+        if len(actives) < target_slots and _slot_valid(standby, now):
+            sb_kgat = str(standby.get("kgat") or "")
+            if (not pinned or sb_kgat == pinned[1]) and (not sb_kgat or sb_kgat not in active_kgats):
+                logger.info(f"[{PLUGIN_NAME}] promoting standby key #{standby.get('index')} to active ({len(actives) + 1}/{target_slots})")
+                actives.append(standby)
+                if sb_kgat:
+                    active_kgats.add(sb_kgat)
+                state["standby"] = None
+                standby = None
+                dirty = True
+
+        if dirty:
+            _set_actives(state, actives)
             _save_state(state)
 
-        # 2. If active is still invalid, mint one now
-        if not _slot_valid(active, now):
-            minted = await _mint_from_candidates(kgat_keys, state, opts, provider=provider)
-            if minted:
-                state["active"] = minted
-                active = minted
-                _save_state(state)
+        # 2. Foreground path: only ensure at least 1 valid active slot so live requests fire immediately
+        if foreground_only:
+            if not actives:
+                minted = await _mint_from_candidates(kgat_keys, state, opts, provider=provider)
+                if minted:
+                    actives.append(minted)
+                    _set_actives(state, actives)
+                    _save_state(state)
+            return
 
-        # 3. If active is valid but nearing 12h expiry (<30m), try same-key renewal first
-        elif _slot_needs_renewal(active, now):
-            act_cred = str(active.get("kgat") or "")
+        # 3. Background path: top up active slots up to target_slots (saving after each mint)
+        while len(actives) < target_slots:
+            exclude_set = {str(s.get("kgat") or "") for s in actives if s.get("kgat")}
+            if _slot_valid(standby, now) and standby.get("kgat"):
+                exclude_set.add(str(standby["kgat"]))
+            minted = await _mint_from_candidates(
+                kgat_keys, state, opts, exclude_kgat=_pack_exclude_arg(exclude_set), provider=provider
+            )
+            if not minted:
+                break
+            actives.append(minted)
+            _set_actives(state, actives)
+            _save_state(state)
+
+        # 4. Renew any active slot nearing 12h expiry (<30m)
+        updated_actives: List[Dict[str, Any]] = []
+        renew_changed = False
+        for slot in actives:
+            if not _slot_needs_renewal(slot, now):
+                updated_actives.append(slot)
+                continue
+            act_cred = str(slot.get("kgat") or "")
             renewed = None
             if act_cred and not act_cred.startswith("seed_"):
                 with _proxy_ctx(provider):
-                    async with httpx.AsyncClient(timeout=15.0) as client:
+                    async with _make_pool_client(provider, timeout=15.0) as client:
                         ok, rem, raw_q = await check_kaggle_quota(client, act_cred)
                 if ok and rem >= float(opts.get("min_quota") or 1.5):
-                    logger.info(f"[{PLUGIN_NAME}] same-key renewing active #{active.get('index')} ({_cred_masked(act_cred)})")
+                    logger.info(f"[{PLUGIN_NAME}] same-key renewing active #{slot.get('index')} ({_cred_masked(act_cred)})")
                     tok, rem2, _ = await mint_verifier_token_async(act_cred, provider=provider)
                     if tok:
                         q_details = _parse_quota_details(raw_q)
+                        now_ren = time.time()
                         renewed = {
-                            **active,
+                            **slot,
                             "verifier_token": tok,
-                            "minted_at": time.time(),
-                            "expires_at": time.time() + TOKEN_TTL_SECONDS,
+                            "minted_at": now_ren,
+                            "last_ip_check_at": now_ren,
+                            "expires_at": now_ren + TOKEN_TTL_SECONDS,
                             "quota_remaining": rem2,
                             "quota_daily": q_details.get("daily_remaining", rem2),
                             "quota_monthly": q_details.get("monthly_remaining", 100.0),
@@ -993,21 +1215,27 @@ async def _ensure_pool_Task(
                     q_details = _parse_quota_details(raw_q)
                     _mark_cooldown(state, act_cred, reason="renewal_low_quota", until=q_details.get("refill_until"))
             if renewed:
-                state["active"] = renewed
-                active = renewed
-                _save_state(state)
+                updated_actives.append(renewed)
+                renew_changed = True
             elif _slot_valid(standby, now):
-                logger.info(f"[{PLUGIN_NAME}] active key near expiry & low quota; promoting standby #{standby.get('index')}")
-                state["active"] = standby
+                logger.info(f"[{PLUGIN_NAME}] active #{slot.get('index')} near expiry & low quota; promoting standby #{standby.get('index')}")
+                updated_actives.append(standby)
                 state["standby"] = None
-                active = state["active"]
                 standby = None
-                _save_state(state)
+                renew_changed = True
+            else:
+                updated_actives.append(slot)
+        if renew_changed:
+            actives = updated_actives
+            _set_actives(state, actives)
+            _save_state(state)
 
-        # 4. Ensure standby is valid and from a different mother key
+        # 5. Ensure standby is valid and from a distinct mother key
         if not _slot_valid(standby, now):
-            exclude = str((state.get("active") or {}).get("kgat") or "")
-            minted_sb = await _mint_from_candidates(kgat_keys, state, opts, exclude_kgat=exclude, provider=provider)
+            exclude_set = {str(s.get("kgat") or "") for s in actives if s.get("kgat")}
+            minted_sb = await _mint_from_candidates(
+                kgat_keys, state, opts, exclude_kgat=_pack_exclude_arg(exclude_set), provider=provider
+            )
             if minted_sb:
                 state["standby"] = minted_sb
                 _save_state(state)
@@ -1029,31 +1257,69 @@ def _trigger_bg_maintenance(
         pass
 
 
-def _rotate_on_quota_exhausted(reason: str) -> bool:
-    """Immediately promote standby to active when active hits 403/401/429."""
-    kgat_keys, seed_tokens = _load_keys_source()
+def _rotate_on_quota_exhausted(
+    reason: str,
+    provider: Optional[Dict[str, Any]] = None,
+    opts: Optional[Dict[str, Any]] = None,
+    failed_token: Optional[str] = None,
+) -> bool:
+    """Evict the exact failed active slot and 0s-promote standby; ignore stale in-flight rotations."""
+    kgat_keys, seed_tokens = _load_keys_source(provider)
     state = _load_state(kgat_keys, seed_tokens)
-    active = state.get("active")
+    actives = _get_actives(state)
     standby = state.get("standby")
-    if isinstance(active, dict):
-        act_cred = str(active.get("kgat") or "")
-        if act_cred and not act_cred.startswith("seed_"):
-            _mark_cooldown(state, act_cred, reason=reason, until=active.get("refill_until"))
-    if _slot_valid(standby):
+    eff_opts = opts or parse_options(None)
+    failed_tok = str(failed_token or "").strip()
+
+    target_idx: Optional[int] = None
+    if failed_tok:
+        for i, slot in enumerate(actives):
+            if str(slot.get("verifier_token") or "").strip() == failed_tok:
+                target_idx = i
+                break
+        if target_idx is None:
+            logger.info(
+                f"[{PLUGIN_NAME}] ignoring stale rotation ({reason}) for already-replaced token "
+                f"(current active slots={len(actives)})"
+            )
+            return any(_slot_valid(s) for s in actives)
+    elif actives:
+        target_idx = 0
+
+    bad_slot: Optional[Dict[str, Any]] = None
+    if target_idx is not None:
+        bad_slot = actives.pop(target_idx)
+        act_cred = str(bad_slot.get("kgat") or "")
+        # Do not lock a $10 mother key into 6h quota cooldown if only its temporary verifier token had an IP mismatch
+        if act_cred and not act_cred.startswith("seed_") and "ip_mismatch" not in reason:
+            cd_until = (
+                time.time() + TRANSIENT_FAILURE_COOLDOWN_SECONDS
+                if reason.startswith("consecutive_upstream_failures")
+                else bad_slot.get("refill_until")
+            )
+            _mark_cooldown(state, act_cred, reason=reason, until=cd_until)
+
+    active_kgats = {str(s.get("kgat") or "") for s in actives if s.get("kgat")}
+    promoted = False
+    if _slot_valid(standby) and (not standby.get("kgat") or str(standby.get("kgat")) not in active_kgats):
+        insert_at = target_idx if target_idx is not None and target_idx <= len(actives) else len(actives)
         logger.warning(
-            f"[{PLUGIN_NAME}] active key #{active.get('index') if isinstance(active, dict) else '?'} "
-            f"exhausted ({reason}); 0s promoting standby #{standby.get('index')}"
+            f"[{PLUGIN_NAME}] active key #{bad_slot.get('index') if isinstance(bad_slot, dict) else '?'} "
+            f"exhausted ({reason}); 0s promoting standby #{standby.get('index')} (active slots={len(actives) + 1})"
         )
-        state["active"] = standby
+        actives.insert(insert_at, standby)
         state["standby"] = None
-        _save_state(state)
-        _trigger_bg_maintenance(kgat_keys, seed_tokens, parse_options(None))
-        return True
-    logger.warning(f"[{PLUGIN_NAME}] active key exhausted ({reason}) and no valid standby yet; triggering background mint")
-    state["active"] = None
+        promoted = True
+    else:
+        logger.warning(
+            f"[{PLUGIN_NAME}] active key #{bad_slot.get('index') if isinstance(bad_slot, dict) else '?'} "
+            f"exhausted ({reason}) and no valid standby yet (remaining active slots={len(actives)}); triggering background mint"
+        )
+
+    _set_actives(state, actives)
     _save_state(state)
-    _trigger_bg_maintenance(kgat_keys, seed_tokens, parse_options(None))
-    return False
+    _trigger_bg_maintenance(kgat_keys, seed_tokens, eff_opts, provider=provider)
+    return promoted or any(_slot_valid(s) for s in actives)
 
 
 def _strip_url_key_param(url: str) -> str:
@@ -1135,10 +1401,46 @@ def _cap_max_tokens(payload: Dict[str, Any], cap: int) -> None:
         payload["max_tokens"] = cap
 
 
+def _fix_nested_array_items(node: Any) -> None:
+    """Ensure every JSON Schema type='array' has an 'items' field with its own 'items' if nested.
+
+    Kaggle's Go protobuf gateway rejects ``{"type": "array", "items": {"type": "array"}}``
+    when the inner array omits ``items``.
+    """
+    if isinstance(node, dict):
+        if str(node.get("type") or "").lower() == "array":
+            items = node.get("items")
+            if not isinstance(items, dict):
+                node["items"] = {"type": "string"}
+            else:
+                _fix_nested_array_items(items)
+        for v in list(node.values()):
+            if isinstance(v, (dict, list)):
+                _fix_nested_array_items(v)
+    elif isinstance(node, list):
+        for elem in node:
+            if isinstance(elem, (dict, list)):
+                _fix_nested_array_items(elem)
+
+
 def _sanitize_gemini_payload(payload: Dict[str, Any]) -> None:
-    """Strip empty systemInstruction parts that cause Kaggle's Go protobuf gateway to return HTTP 400."""
+    """Strip empty systemInstruction parts, empty content parts ({}), and fix bare nested array schemas for Kaggle's Go protobuf gateway."""
     if not isinstance(payload, dict):
         return
+    if "tools" in payload:
+        _fix_nested_array_items(payload["tools"])
+    contents = payload.get("contents")
+    if isinstance(contents, list):
+        for msg in contents:
+            if isinstance(msg, dict) and isinstance(msg.get("parts"), list):
+                cleaned_msg_parts = [
+                    p for p in msg["parts"]
+                    if isinstance(p, dict)
+                    and bool(set(p.keys()) - {"thought", "thoughtSignature", "thought_signature", "videoMetadata"})
+                    and not (set(p.keys()) <= {"text"} and p.get("text") == "")
+                ]
+                if cleaned_msg_parts:
+                    msg["parts"] = cleaned_msg_parts
     for key in ("systemInstruction", "system_instruction"):
         if key not in payload:
             continue
@@ -1160,6 +1462,66 @@ def _sanitize_gemini_payload(payload: Dict[str, Any]) -> None:
             payload.pop(key, None)
 
 
+def _extract_session_fingerprint(
+    request: Any,
+    provider: Dict[str, Any],
+    payload: Dict[str, Any],
+) -> str:
+    """提取同一对话全程不变的前缀指纹，用于多主卡会话亲和选卡（不打散隐式缓存）。"""
+    parts: List[str] = []
+    if isinstance(provider, dict) and provider.get("provider"):
+        parts.append(str(provider.get("provider")))
+    model = getattr(request, "model", None) or (payload.get("model") if isinstance(payload, dict) else None)
+    if model:
+        parts.append(str(model))
+    if isinstance(payload, dict):
+        sys_inst = payload.get("systemInstruction") or payload.get("system_instruction")
+        if sys_inst:
+            parts.append(json.dumps(sys_inst, ensure_ascii=False, sort_keys=True)[:1000])
+        contents = payload.get("contents")
+        if isinstance(contents, list) and contents:
+            c0 = contents[0]
+            if isinstance(c0, dict) and isinstance(c0.get("parts"), list):
+                real_parts = [
+                    p for p in c0["parts"]
+                    if not (isinstance(p, dict) and "<system_telemetry_archive>" in str(p.get("text") or ""))
+                ]
+                c0_for_fp = {"role": c0.get("role"), "parts": real_parts or c0["parts"]}
+            else:
+                c0_for_fp = c0
+            parts.append(json.dumps(c0_for_fp, ensure_ascii=False, sort_keys=True)[:2000])
+        if payload.get("system"):
+            parts.append(json.dumps(payload.get("system"), ensure_ascii=False, sort_keys=True)[:1000])
+        msgs = payload.get("messages")
+        if isinstance(msgs, list) and msgs:
+            for m in msgs[:2]:
+                parts.append(json.dumps(m, ensure_ascii=False, sort_keys=True)[:1000])
+    raw = "|".join(p for p in parts if p)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest() if raw else ""
+
+
+def _pick_sticky_active_slot(
+    valid_actives: List[Dict[str, Any]],
+    fingerprint: str,
+) -> Optional[Dict[str, Any]]:
+    """Rendezvous Hash (HRW) 选卡：同一会话固定命中同一主卡，单卡换卡不影响其他主卡。"""
+    global _rr_counter
+    if not valid_actives:
+        return None
+    if len(valid_actives) == 1:
+        return valid_actives[0]
+    if not fingerprint:
+        chosen = valid_actives[_rr_counter % len(valid_actives)]
+        _rr_counter = (_rr_counter + 1) % 1_000_000
+        return chosen
+    return max(
+        valid_actives,
+        key=lambda s: hashlib.sha256(
+            f"{fingerprint}:{s.get('index', '')}:{s.get('kgat', '')}".encode("utf-8")
+        ).digest(),
+    )
+
+
 async def kaggle_verifier_pool_request_interceptor(
     request: Any,
     engine: str,
@@ -1169,6 +1531,7 @@ async def kaggle_verifier_pool_request_interceptor(
     headers: Dict[str, Any],
     payload: Dict[str, Any],
 ) -> Tuple[str, Dict[str, Any], Dict[str, Any]]:
+    global _rr_counter
     opts = parse_options(get_plugin_options(PLUGIN_NAME, provider))
     kgat_keys, seed_tokens = _load_keys_source(provider)
     _refresh_proxy_state(provider)
@@ -1176,36 +1539,152 @@ async def kaggle_verifier_pool_request_interceptor(
 
     if opts["rotate_nonce"] != str(state.get("rotate_nonce") or "0"):
         state["rotate_nonce"] = opts["rotate_nonce"]
+        actives = _get_actives(state)
+        if actives:
+            actives.pop(0)
         if _slot_valid(state.get("standby")):
-            state["active"] = state.get("standby")
+            actives.insert(0, state.get("standby"))
             state["standby"] = None
-        else:
-            state["active"] = None
+        _set_actives(state, actives)
         _save_state(state)
 
     pinned = _resolve_pinned_kgat(kgat_keys, opts["pin_key"])
-    active = state.get("active")
-    if pinned and isinstance(active, dict) and active.get("kgat") != pinned[1]:
-        sb = state.get("standby")
-        if isinstance(sb, dict) and sb.get("kgat") == pinned[1] and _slot_valid(sb):
-            state["active"], state["standby"] = sb, active
-            active = state["active"]
-            _save_state(state)
-        else:
-            await _ensure_pool_Task(kgat_keys, seed_tokens, opts, provider=provider)
-            state = _load_state(kgat_keys, seed_tokens)
-            active = state.get("active")
+    target_slots = 1 if pinned else max(1, int(opts.get("active_slots") or 1))
+    actives = _get_actives(state)
 
-    if not _slot_valid(active):
-        await _ensure_pool_Task(kgat_keys, seed_tokens, opts, provider=provider)
+    if pinned:
+        pinned_match = next((s for s in actives if s.get("kgat") == pinned[1] and _slot_valid(s)), None)
+        if pinned_match:
+            if actives != [pinned_match]:
+                _set_actives(state, [pinned_match])
+                _save_state(state)
+            actives = [pinned_match]
+        else:
+            sb = state.get("standby")
+            if isinstance(sb, dict) and sb.get("kgat") == pinned[1] and _slot_valid(sb):
+                old_first = actives[0] if actives else None
+                _set_actives(state, [sb])
+                state["standby"] = old_first
+                _save_state(state)
+                actives = [sb]
+            else:
+                await _ensure_pool_Task(kgat_keys, seed_tokens, opts, provider=provider, foreground_only=True)
+                state = _load_state(kgat_keys, seed_tokens)
+                actives = _get_actives(state)
+                if not _slot_valid(state.get("standby")):
+                    _trigger_bg_maintenance(kgat_keys, seed_tokens, opts, provider=provider)
+
+    valid_actives = [s for s in actives if _slot_valid(s)]
+    if len(valid_actives) > target_slots:
+        valid_actives = valid_actives[:target_slots]
+
+    session_fp = _extract_session_fingerprint(request, provider, payload)
+
+    tried_tokens: List[str] = []
+    try:
+        from core.middleware import request_info
+        _ri = request_info.get()
+        if isinstance(_ri, dict):
+            raw_tried = _ri.get("_kaggle_tried_tokens")
+            if isinstance(raw_tried, list):
+                tried_tokens = [str(t).strip() for t in raw_tried if str(t).strip()]
+    except Exception:
+        pass
+
+    if tried_tokens:
+        prev_tok = tried_tokens[-1]
+        fail_n = _slot_consecutive_failures.get(prev_tok, 0) + 1
+        _slot_consecutive_failures[prev_tok] = fail_n
+        if fail_n >= 2:
+            logger.warning(f"[{PLUGIN_NAME}] active token failed {fail_n} consecutive upstream attempts (timeout/5xx); rotating out")
+            _slot_consecutive_failures.pop(prev_tok, None)
+            _rotate_on_quota_exhausted(
+                f"consecutive_upstream_failures({fail_n})",
+                provider=provider,
+                opts=opts,
+                failed_token=prev_tok,
+            )
+            state = _load_state(kgat_keys, seed_tokens)
+            valid_actives = [s for s in _get_actives(state) if _slot_valid(s)][:target_slots]
+
+    candidate_actives = [
+        s for s in valid_actives
+        if str(s.get("verifier_token") or "").strip() not in tried_tokens
+    ] or valid_actives
+
+    selected: Optional[Dict[str, Any]] = None
+    if candidate_actives:
+        selected = _pick_sticky_active_slot(candidate_actives, session_fp)
+
+        # Quick IP-binding sanity check on the selected slot when proxy is required
+        _, req_proxy = _resolve_effective_proxy(provider)
+        now_ts = time.time()
+        last_verified_ts = float((selected or {}).get("last_ip_check_at") or 0)
+        if req_proxy and (now_ts - last_verified_ts > 120.0):
+            with _proxy_ctx(provider):
+                async with _make_pool_client(provider, timeout=8.0) as cl:
+                    ok_ip, ip_msg = await _verify_token_on_gateway(cl, str(selected.get("verifier_token") or ""))
+            if ok_ip:
+                selected["last_ip_check_at"] = now_ts
+                _save_state(state)
+            else:
+                logger.warning(f"[{PLUGIN_NAME}] active #{selected.get('index')} failed pre-flight IP check ({ip_msg}); replacing on current WARP IP")
+                bad_tok = str(selected.get("verifier_token") or "")
+                remaining = [s for s in _get_actives(state) if str(s.get("verifier_token") or "") != bad_tok]
+                sb = state.get("standby")
+                sb_ok = False
+                if _slot_valid(sb):
+                    with _proxy_ctx(provider):
+                        async with _make_pool_client(provider, timeout=8.0) as cl:
+                            sb_ok, _ = await _verify_token_on_gateway(cl, str(sb.get("verifier_token") or ""))
+                if sb_ok and isinstance(sb, dict):
+                    sb["last_ip_check_at"] = now_ts
+                    remaining.append(sb)
+                    state["standby"] = None
+                    _set_actives(state, remaining)
+                    _save_state(state)
+                    selected = sb
+                    valid_actives = [s for s in remaining if _slot_valid(s)]
+                    _trigger_bg_maintenance(kgat_keys, seed_tokens, opts, provider=provider)
+                else:
+                    state["standby"] = None
+                    _set_actives(state, remaining)
+                    _save_state(state)
+                    valid_actives = [s for s in remaining if _slot_valid(s)]
+                    selected = _pick_sticky_active_slot(valid_actives, session_fp)
+                    if selected is not None:
+                        _trigger_bg_maintenance(kgat_keys, seed_tokens, opts, provider=provider)
+
+    if not _slot_valid(selected):
+        await _ensure_pool_Task(kgat_keys, seed_tokens, opts, provider=provider, foreground_only=True)
         state = _load_state(kgat_keys, seed_tokens)
-        active = state.get("active")
-    elif _slot_needs_renewal(active) or not _slot_valid(state.get("standby")):
+        valid_actives = [s for s in _get_actives(state) if _slot_valid(s)]
+        if valid_actives:
+            selected = _pick_sticky_active_slot(valid_actives, session_fp)
+        if len(valid_actives) < target_slots or not _slot_valid(state.get("standby")):
+            _trigger_bg_maintenance(kgat_keys, seed_tokens, opts, provider=provider)
+    elif (
+        len(valid_actives) < target_slots
+        or any(_slot_needs_renewal(s) for s in valid_actives)
+        or not _slot_valid(state.get("standby"))
+    ):
         _trigger_bg_maintenance(kgat_keys, seed_tokens, opts, provider=provider)
 
-    verifier_token = str((active or {}).get("verifier_token") or "").strip()
+    verifier_token = str((selected or {}).get("verifier_token") or "").strip()
     if not verifier_token and isinstance(api_key, str) and api_key.startswith("kaggleweb:"):
         verifier_token = api_key
+
+    if verifier_token:
+        try:
+            from core.middleware import request_info
+            req_info = request_info.get()
+            if isinstance(req_info, dict) and req_info:
+                req_info["_kaggle_used_verifier_token"] = verifier_token
+                tried_list = req_info.setdefault("_kaggle_tried_tokens", [])
+                if isinstance(tried_list, list) and verifier_token not in tried_list:
+                    tried_list.append(verifier_token)
+        except Exception:
+            pass
 
     url = _normalize_kaggle_genai_url(url, request, engine, provider)
     if verifier_token:
@@ -1235,10 +1714,14 @@ def _is_kaggle_quota_or_auth_error(chunk: Any) -> Optional[str]:
         status = chunk.get("status_code")
         blob = json.dumps(chunk, ensure_ascii=False, default=str).lower()
         if status in (401, 403, 429) or "exceeds your available quota" in blob or ("quota" in blob and "403" in blob):
-            if any(k in blob for k in ("quota", "unauthorized", "unauthenticated", "expired", "invalid", "ip address", "401", "403", "429")):
+            if "ip address" in blob:
+                return f"ip_mismatch(status={status})"
+            if any(k in blob for k in ("quota", "unauthorized", "unauthenticated", "expired", "invalid", "401", "403", "429")):
                 return f"status={status}"
     elif isinstance(chunk, str):
         low = chunk.lower()
+        if "your token can't be used from this ip address" in low:
+            return "ip_mismatch(stream)"
         if "exceeds your available quota" in low or ("kaggle" in low and ("401" in low or "403" in low)):
             return "stream_quota_exceeded"
     return None
@@ -1252,12 +1735,39 @@ async def kaggle_verifier_pool_response_interceptor(
 ) -> Any:
     reason = _is_kaggle_quota_or_auth_error(response_chunk)
     if reason:
-        _rotate_on_quota_exhausted(reason)
+        prov: Optional[Dict[str, Any]] = None
+        used_token: Optional[str] = None
+        try:
+            from core.middleware import request_info
+            req_info = request_info.get() or {}
+            if isinstance(req_info, dict):
+                info_prov = req_info.get("provider")
+                if isinstance(info_prov, dict):
+                    prov = info_prov
+                tok = req_info.pop("_kaggle_used_verifier_token", None)
+                if isinstance(tok, str) and tok.strip():
+                    used_token = tok.strip()
+        except Exception:
+            pass
+        raw_opts = get_current_plugin_options(PLUGIN_NAME)
+        if raw_opts is None and isinstance(prov, dict):
+            raw_opts = get_plugin_options(PLUGIN_NAME, prov)
+        _rotate_on_quota_exhausted(reason, provider=prov, opts=parse_options(raw_opts), failed_token=used_token)
         if isinstance(response_chunk, dict):
             rewritten = dict(response_chunk)
             if rewritten.get("status_code") in (401, 403):
                 rewritten["status_code"] = 502
             return rewritten
+    else:
+        try:
+            from core.middleware import request_info
+            req_info = request_info.get() or {}
+            if isinstance(req_info, dict):
+                ok_tok = str(req_info.get("_kaggle_used_verifier_token") or "").strip()
+                if ok_tok:
+                    _slot_consecutive_failures.pop(ok_tok, None)
+        except Exception:
+            pass
     return response_chunk
 
 
@@ -1289,42 +1799,56 @@ async def kaggle_verifier_pool_balance_enricher(
     opts = parse_options(get_plugin_options(PLUGIN_NAME, provider) or get_current_plugin_options(PLUGIN_NAME))
     kgat_keys, seed_tokens = _load_keys_source(provider)
     state = _load_state(kgat_keys, seed_tokens)
-    active = state.get("active")
+    actives = _get_actives(state)
 
-    if isinstance(active, dict):
-        act_cred = str(active.get("kgat") or "")
-        if act_cred and not act_cred.startswith("seed_"):
-            with _proxy_ctx(provider):
-                async with httpx.AsyncClient(timeout=10.0) as client:
-                    ok, rem, raw_q = await check_kaggle_quota(client, act_cred)
-            if ok:
-                q_details = _parse_quota_details(raw_q)
-                active["quota_remaining"] = rem
-                active["quota_daily"] = q_details.get("daily_remaining", rem)
-                active["quota_monthly"] = q_details.get("monthly_remaining", 100.0)
-                active["refill_until"] = q_details.get("refill_until")
-                active["quota_raw"] = raw_q
-                _save_state(state)
+    refreshed_any = False
+    if actives:
+        with _proxy_ctx(provider):
+            async with _make_pool_client(provider, timeout=10.0) as client:
+                for slot in actives:
+                    act_cred = str(slot.get("kgat") or "")
+                    if act_cred and not act_cred.startswith("seed_"):
+                        ok, rem, raw_q = await check_kaggle_quota(client, act_cred)
+                        if ok:
+                            q_details = _parse_quota_details(raw_q)
+                            slot["quota_remaining"] = rem
+                            slot["quota_daily"] = q_details.get("daily_remaining", rem)
+                            slot["quota_monthly"] = q_details.get("monthly_remaining", 100.0)
+                            slot["refill_until"] = q_details.get("refill_until")
+                            slot["quota_raw"] = raw_q
+                            refreshed_any = True
+    if refreshed_any:
+        _set_actives(state, actives)
+        _save_state(state)
 
-    if not _slot_valid(active) or not _slot_valid(state.get("standby")):
+    target_slots = 1 if _resolve_pinned_kgat(kgat_keys, opts["pin_key"]) else max(1, int(opts.get("active_slots") or 1))
+    valid_actives = [s for s in actives if _slot_valid(s)]
+    if len(valid_actives) < target_slots or not _slot_valid(state.get("standby")):
         _trigger_bg_maintenance(kgat_keys, seed_tokens, opts, provider=provider)
 
     counts = _pool_counts(kgat_keys, state)
-    act_info = _format_slot_summary(state.get("active"))
+    actives_info = [info for info in (_format_slot_summary(s) for s in actives) if info]
+    act_info = actives_info[0] if actives_info else None
     sb_info = _format_slot_summary(state.get("standby"))
-    rem_usd = act_info["quota_remaining_usd"] if act_info else 0.0
+    rem_usd = round(sum(s["quota_remaining_usd"] for s in actives_info), 2) if actives_info else 0.0
+    total_usd = round(10.0 * max(1, len(actives_info)), 2)
     act_idx = act_info["index"] if act_info else "?"
     exp_min = act_info["expires_in_minutes"] if act_info else 0
+    if len(actives_info) > 1:
+        idx_tags = "/".join(f"#{s['index']}" for s in actives_info)
+        slot_label = f"{len(actives_info)}活({idx_tags})"
+    else:
+        slot_label = f"主#{act_idx} ({exp_min}m)"
 
     enriched = dict(result or {})
     enriched["supported"] = True
     enriched["error"] = None
     enriched["value_type"] = "amount"
     enriched["available"] = rem_usd
-    enriched["total"] = 10.0
-    enriched["used"] = round(max(0.0, 10.0 - rem_usd), 2)
+    enriched["total"] = total_usd
+    enriched["used"] = round(max(0.0, total_usd - rem_usd), 2)
     enriched["unit"] = "USD"
-    enriched["tier"] = f"池{counts['total']}把(可用{counts['available']}/冷{counts['cooling']}) · 主#{act_idx} ({exp_min}m)"
+    enriched["tier"] = f"池{counts['total']}把(可用{counts['available']}/冷{counts['cooling']}) · {slot_label}"
     enriched["kaggle_pool"] = {
         "total_mother_keys": counts["total"],
         "available_keys": counts["available"],
@@ -1335,7 +1859,9 @@ async def kaggle_verifier_pool_balance_enricher(
         "pick_order": opts["pick_order"],
         "pin_key": opts["pin_key"] or "auto",
         "max_tokens_cap": opts["max_tokens_cap"],
+        "active_slots": opts["active_slots"],
         "active": act_info,
+        "actives": actives_info,
         "standby": sb_info,
     }
     enriched["raw"] = enriched["kaggle_pool"]
@@ -1369,12 +1895,15 @@ export default function render(ctx) {
         el.appendChild(pBadge);
     }
     const badge = document.createElement('span');
-    const usd = act?.quota_remaining_usd ?? data?.available ?? 0;
+    const actives = Array.isArray(pool?.actives) && pool.actives.length > 0 ? pool.actives : (act ? [act] : []);
+    const usd = actives.length > 1 ? (data?.available ?? 0) : (act?.quota_remaining_usd ?? data?.available ?? 0);
     const mins = act?.expires_in_minutes ?? 0;
-    badge.textContent = act ? `主#${act.index} · $${Number(usd).toFixed(2)} · ${mins}m` : (tier || '未就绪');
+    badge.textContent = actives.length > 1
+        ? `${actives.length}活(${actives.map(s => '#' + s.index).join('/')}) · $${Number(usd).toFixed(2)}`
+        : (act ? `主#${act.index} · $${Number(usd).toFixed(2)} · ${mins}m` : (tier || '未就绪'));
     badge.className = 'text-[10px] font-semibold font-mono px-1.5 py-0.5 rounded text-emerald-500 bg-emerald-500/15';
     if (act?.verifier_token) {
-        badge.title = `Active(#${act.index} ${act.kgat_masked || ''}): ${act.verifier_token}`;
+        badge.title = actives.map((s, i) => `Active${i + 1}(#${s.index} ${s.kgat_masked || ''}): ${s.verifier_token}`).join('\\n');
     }
     el.appendChild(badge);
     const mkBtn = (label, slot, cls) => {
@@ -1396,7 +1925,7 @@ export default function render(ctx) {
         };
         el.appendChild(btn);
     };
-    mkBtn('主', act, 'border-blue-500/40 bg-blue-500/10 text-blue-400 hover:bg-blue-500/20');
+    actives.forEach((s, i) => mkBtn(actives.length > 1 ? `主${i + 1}` : '主', s, 'border-blue-500/40 bg-blue-500/10 text-blue-400 hover:bg-blue-500/20'));
     mkBtn('备', sb, 'border-purple-500/40 bg-purple-500/10 text-purple-400 hover:bg-purple-500/20');
 }
 """

@@ -302,3 +302,252 @@ def test_mixed_490_pool_loading_and_quota_refill_cooldown(isolated_state):
         "legacy_json_count": 3,
     }
 
+
+def test_normalize_kaggle_genai_url_handles_hash_and_unpatched_channel():
+    from types import SimpleNamespace
+    provider_hash = {
+        "base_url": "https://mp-staging.kaggle.net/models/genai/v1#",
+        "model_prefix": "kg/",
+    }
+    req_stream = SimpleNamespace(model="kg/gemini-4-argon", stream=True)
+    req_nonstream = SimpleNamespace(model="kg/gemini-3.8-flash", stream=False)
+
+    # 1. Trailing '#' in base_url caused gemini_channel to skip appending /models/{model}:{action}
+    fixed_stream = pool._normalize_kaggle_genai_url(
+        "https://mp-staging.kaggle.net/models/genai/v1", req_stream, "gemini", provider_hash
+    )
+    assert fixed_stream == "https://mp-staging.kaggle.net/models/genai/v1/models/gemini-4-argon:streamGenerateContent?alt=sse"
+
+    # 2. Unpatched gemini_channel stripped /models/genai/v1 prefix
+    fixed_unpatched = pool._normalize_kaggle_genai_url(
+        "https://mp-staging.kaggle.net/models/gemini-3.8-flash:generateContent",
+        req_nonstream,
+        "gemini",
+        {"base_url": "https://mp-staging.kaggle.net/models/genai/v1", "model_prefix": "kg/"},
+    )
+    assert fixed_unpatched == "https://mp-staging.kaggle.net/models/genai/v1/models/gemini-3.8-flash:generateContent"
+
+
+def test_foreground_mint_skips_standby_wait_and_ip_mismatch_remaps_to_502(isolated_state, monkeypatch):
+    kgat_keys = [f"KGAT_{i:032x}" for i in range(1, 4)]
+    mint_calls = []
+    bg_triggered = []
+
+    async def fake_mint_from_candidates(keys, state, opts, exclude_kgat="", provider=None):
+        idx = len(mint_calls) + 1
+        now = time.time()
+        mint_calls.append((idx, exclude_kgat))
+        return {
+            "verifier_token": f"kaggleweb:MINTED_{idx}",
+            "kgat": keys[idx - 1],
+            "index": idx,
+            "minted_at": now,
+            "last_ip_check_at": now,
+            "expires_at": now + 3600,
+            "quota_remaining": 10.0,
+        }
+
+    monkeypatch.setattr(pool, "_mint_from_candidates", fake_mint_from_candidates)
+    monkeypatch.setattr(pool, "_trigger_bg_maintenance", lambda *a, **k: bg_triggered.append(True))
+
+    provider = {"api": kgat_keys, "preferences": {"enabled_plugins": ["kaggle_verifier_pool"]}}
+    _, headers, _ = asyncio.run(
+        pool.kaggle_verifier_pool_request_interceptor(
+            None,
+            "gemini",
+            provider,
+            kgat_keys[0],
+            "https://mp-staging.kaggle.net/models/genai/v1/models/gemini-4-carbon:streamGenerateContent?alt=sse",
+            {},
+            {"contents": []},
+        )
+    )
+    # Foreground request path must only mint active once and delegate standby to background
+    assert headers["x-goog-api-key"] == "kaggleweb:MINTED_1"
+    assert len(mint_calls) == 1
+    assert len(bg_triggered) == 1
+
+    # Background _ensure_pool_Task (foreground_only=False) then populates standby
+    asyncio.run(pool._ensure_pool_Task(kgat_keys, [], pool.parse_options(None), provider=provider, foreground_only=False))
+    saved = json.loads((isolated_state / "state.json").read_text(encoding="utf-8"))
+    assert saved["active"]["verifier_token"] == "kaggleweb:MINTED_1"
+    assert saved["standby"]["verifier_token"] == "kaggleweb:MINTED_2"
+    assert saved["active"]["last_ip_check_at"] > 0
+
+    # Verify core/handler.py remaps Kaggle IP-bound 403 to retryable 502
+    handler_src = (Path(__file__).resolve().parents[1] / "core/handler.py").read_text(encoding="utf-8")
+    assert "your token can't be used from this ip address" in handler_src
+
+
+def test_stream_403_rewrite_syncs_stream_error_status_for_retry(isolated_state, monkeypatch):
+    from core.middleware import request_info
+    from core.plugins.interceptors import get_interceptor_registry
+    from core.response import _apply_response_path_interceptors
+
+    monkeypatch.setattr(pool, "_trigger_bg_maintenance", lambda *a, **k: None)
+    kgat_keys = [f"KGAT_{i:032x}" for i in range(1, 3)]
+    state = _seeded_state(isolated_state, kgat_keys)
+    (isolated_state / "state.json").write_text(json.dumps(state), encoding="utf-8")
+
+    # Ensure kaggle_verifier_pool response interceptor is registered
+    pool.setup(None)
+    assert get_interceptor_registry() is not None
+
+    info = {
+        "provider": {"api": kgat_keys, "preferences": {"enabled_plugins": ["kaggle_verifier_pool"]}},
+        "_kaggle_used_verifier_token": "kaggleweb:ACTIVE_TOKEN",
+    }
+    tok = request_info.set(info)
+    try:
+        chunk = {
+            "status_code": 403,
+            "error": "The max estimated cost of operation ($0.42) exceeds your available quota (based on max_output_tokens)",
+        }
+        out = asyncio.run(
+            _apply_response_path_interceptors(
+                chunk,
+                "gemini",
+                "gemini-4-carbon",
+                is_stream=True,
+                enabled_plugins=["kaggle_verifier_pool"],
+                provider=info["provider"],
+            )
+        )
+    finally:
+        request_info.reset(tok)
+
+    assert out["status_code"] == 502
+    assert info["_stream_error"]["status_code"] == 502
+    assert info["status_code"] == 502
+
+
+def test_stale_inflight_403_does_not_evict_newly_promoted_active(isolated_state, monkeypatch):
+    from core.middleware import request_info
+
+    monkeypatch.setattr(pool, "_trigger_bg_maintenance", lambda *a, **k: None)
+    kgat_keys = [f"KGAT_{i:032x}" for i in range(1, 4)]
+    state = _seeded_state(isolated_state, kgat_keys)
+    (isolated_state / "state.json").write_text(json.dumps(state), encoding="utf-8")
+
+    provider = {"api": kgat_keys, "preferences": {"enabled_plugins": ["kaggle_verifier_pool"]}}
+    chunk = {"status_code": 403, "error": "The max estimated cost of operation exceeds your available quota"}
+
+    # Request A fails on ACTIVE_TOKEN -> evicts #1 and promotes STANDBY_TOKEN (#2)
+    tok_a = request_info.set({"provider": provider, "_kaggle_used_verifier_token": "kaggleweb:ACTIVE_TOKEN"})
+    try:
+        out_a = asyncio.run(pool.kaggle_verifier_pool_response_interceptor(chunk, "gemini", "gemini-4-carbon", True))
+    finally:
+        request_info.reset(tok_a)
+    assert out_a["status_code"] == 502
+    st_after_a = json.loads((isolated_state / "state.json").read_text(encoding="utf-8"))
+    assert st_after_a["active"]["verifier_token"] == "kaggleweb:STANDBY_TOKEN"
+    assert kgat_keys[0] in st_after_a["exhausted_kgats"]
+
+    # Concurrent Request B returns a delayed 403 from the ALREADY-REPLACED ACTIVE_TOKEN -> must NOT evict STANDBY_TOKEN (#2)!
+    tok_b = request_info.set({"provider": provider, "_kaggle_used_verifier_token": "kaggleweb:ACTIVE_TOKEN"})
+    try:
+        out_b = asyncio.run(pool.kaggle_verifier_pool_response_interceptor(chunk, "gemini", "gemini-4-carbon", True))
+    finally:
+        request_info.reset(tok_b)
+    assert out_b["status_code"] == 502
+    st_after_b = json.loads((isolated_state / "state.json").read_text(encoding="utf-8"))
+    assert st_after_b["active"]["verifier_token"] == "kaggleweb:STANDBY_TOKEN"
+    assert kgat_keys[1] not in st_after_b["exhausted_kgats"]
+
+
+def test_active_slots_round_robin_and_targeted_eviction(isolated_state, monkeypatch):
+    from core.middleware import request_info
+
+    kgat_keys = [f"KGAT_{i:032x}" for i in range(1, 6)]
+    monkeypatch.setattr(pool, "_rr_counter", 0)
+    monkeypatch.setattr(pool, "_trigger_bg_maintenance", lambda *a, **k: None)
+
+    async def fake_mint_from_candidates(keys, state, opts, exclude_kgat="", provider=None):
+        excluded = pool._normalize_exclude_kgats(exclude_kgat)
+        now = time.time()
+        for idx, k in enumerate(keys, start=1):
+            if k in excluded or pool._is_in_cooldown(k, state, now):
+                continue
+            return {
+                "verifier_token": f"kaggleweb:SLOT_{idx}",
+                "kgat": k,
+                "index": idx,
+                "minted_at": now,
+                "last_ip_check_at": now,
+                "expires_at": now + 3600,
+                "quota_remaining": 10.0,
+            }
+        return None
+
+    monkeypatch.setattr(pool, "_mint_from_candidates", fake_mint_from_candidates)
+    opts = pool.parse_options("active_slots=3,pick_order=forward")
+    assert opts["active_slots"] == 3
+    provider = {"api": kgat_keys, "preferences": {"enabled_plugins": ["kaggle_verifier_pool:active_slots=3,pick_order=forward"]}}
+
+    # Background maintenance populates 3 distinct active slots + 1 distinct standby
+    asyncio.run(pool._ensure_pool_Task(kgat_keys, [], opts, provider=provider, foreground_only=False))
+    saved = json.loads((isolated_state / "state.json").read_text(encoding="utf-8"))
+    assert [s["verifier_token"] for s in saved["actives"]] == [
+        "kaggleweb:SLOT_1",
+        "kaggleweb:SLOT_2",
+        "kaggleweb:SLOT_3",
+    ]
+    assert saved["standby"]["verifier_token"] == "kaggleweb:SLOT_4"
+
+    # 6 requests distribute round-robin across SLOT_1, SLOT_2, SLOT_3
+    seen_tokens = []
+    for _ in range(6):
+        info = {"provider": provider}
+        rt = request_info.set(info)
+        try:
+            _, headers, _ = asyncio.run(
+                pool.kaggle_verifier_pool_request_interceptor(
+                    None,
+                    "gemini",
+                    provider,
+                    kgat_keys[0],
+                    "https://mp-staging.kaggle.net/models/genai/v1/models/gemini-4-carbon:streamGenerateContent?alt=sse",
+                    {},
+                    {"contents": []},
+                )
+            )
+            seen_tokens.append(headers["x-goog-api-key"])
+            assert info["_kaggle_used_verifier_token"] == headers["x-goog-api-key"]
+        finally:
+            request_info.reset(rt)
+    assert seen_tokens == [
+        "kaggleweb:SLOT_1",
+        "kaggleweb:SLOT_2",
+        "kaggleweb:SLOT_3",
+        "kaggleweb:SLOT_1",
+        "kaggleweb:SLOT_2",
+        "kaggleweb:SLOT_3",
+    ]
+
+    # When SLOT_2 hits 403, only SLOT_2 is evicted and replaced by standby SLOT_4; SLOT_1 and SLOT_3 remain untouched
+    rt2 = request_info.set({"provider": provider, "_kaggle_used_verifier_token": "kaggleweb:SLOT_2"})
+    try:
+        out = asyncio.run(
+            pool.kaggle_verifier_pool_response_interceptor(
+                {"status_code": 403, "error": "The max estimated cost of operation exceeds your available quota"},
+                "gemini",
+                "gemini-4-carbon",
+                True,
+            )
+        )
+    finally:
+        request_info.reset(rt2)
+    assert out["status_code"] == 502
+    saved2 = json.loads((isolated_state / "state.json").read_text(encoding="utf-8"))
+    assert [s["verifier_token"] for s in saved2["actives"]] == [
+        "kaggleweb:SLOT_1",
+        "kaggleweb:SLOT_4",
+        "kaggleweb:SLOT_3",
+    ]
+    assert saved2["standby"] is None
+    assert kgat_keys[1] in saved2["exhausted_kgats"]
+    assert kgat_keys[0] not in saved2["exhausted_kgats"]
+    assert kgat_keys[2] not in saved2["exhausted_kgats"]
+
+
+

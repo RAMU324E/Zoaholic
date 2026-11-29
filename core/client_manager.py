@@ -5,6 +5,7 @@ HTTP 客户端管理模块
 """
 
 import asyncio
+from http.cookiejar import CookieJar, DefaultCookiePolicy
 import os
 from contextlib import asynccontextmanager
 from urllib.parse import urlparse
@@ -98,6 +99,11 @@ class ClientManager:
                         "timeout": timeout,
                         "limits": limits,
                     }
+                    # 共享连接池跨多张 API Key 复用，默认在入口拒收一切上游 Set-Cookie，防止跨 Key 会话串联。
+                    client_config.setdefault(
+                        "cookies",
+                        CookieJar(policy=DefaultCookiePolicy(allowed_domains=())),
+                    )
                     # 修改原因：渠道传入 timeout=900 这类整数时，httpx 会把 pool timeout 也覆盖为 900 秒。
                     # 修改方式：在请求发送前把 pool timeout 限制为 10 秒，并保留调用方设置的 read timeout。
                     # 目的：连接池耗尽时尽快进入渠道重试，避免 keepalive 先返回假 200 后等待十五分钟。

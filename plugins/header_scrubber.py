@@ -240,7 +240,19 @@ def _preference_header_keys(provider: Any) -> Set[str]:
         return set()
 
 
-def _should_strip(name_lower: str, keep: Set[str], strip: Set[str]) -> bool:
+def _connection_nominated_tokens(headers: Dict[str, Any]) -> Set[str]:
+    """RFC 9110 §7.6.1: 提取入站 Connection 头额外提名的 hop-by-hop 头名（跳过 connection/keep-alive 本身）。"""
+    nominated: Set[str] = set()
+    for k, v in headers.items():
+        if str(k).lower() == "connection" and isinstance(v, str):
+            for tok in v.split(","):
+                t = tok.strip().lower()
+                if t and t not in {"connection", "keep-alive", "close"}:
+                    nominated.add(t)
+    return nominated
+
+
+def _should_strip(name_lower: str, keep: Set[str], strip: Set[str], conn_nominated: Set[str] = frozenset()) -> bool:
     """五层匹配，命中即停。顺序见模块 docstring。"""
     if name_lower in NEVER_STRIP:
         return False
@@ -248,6 +260,8 @@ def _should_strip(name_lower: str, keep: Set[str], strip: Set[str]) -> bool:
         return True
     if name_lower in keep:
         return False
+    if name_lower in conn_nominated:
+        return True
     if name_lower in PROTECTED_EXACT or name_lower.startswith(PROTECTED_PREFIXES):
         return False
     return name_lower in STRIP_EXACT or name_lower.startswith(STRIP_PREFIXES)
@@ -270,11 +284,12 @@ async def header_scrubber_request(
         opts = _parse_options(get_plugin_options(PLUGIN_NAME, provider))
         keep = _split_list(opts.get("keep")) | _preference_header_keys(provider)
         strip = _split_list(opts.get("strip"))
+        conn_nominated = _connection_nominated_tokens(headers)
 
         # 遍历删除，同时天然覆盖同名不同大小写的重复 key
         removed = []
         for name in list(headers.keys()):
-            if _should_strip(str(name).lower(), keep, strip):
+            if _should_strip(str(name).lower(), keep, strip, conn_nominated):
                 del headers[name]
                 removed.append(str(name))
 

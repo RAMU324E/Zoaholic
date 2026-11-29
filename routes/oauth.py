@@ -6,10 +6,13 @@ import json
 import secrets
 import time
 from datetime import datetime, timezone
+from urllib.parse import urlparse
 
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 
+from core.http_headers import _is_trusted_proxy
+from core.utils import scrub_sensitive_error_text
 from routes.deps import verify_admin_api_key
 
 router = APIRouter(tags=["OAuth"])
@@ -80,12 +83,15 @@ def _first_header_value(value: str | None) -> str:
 
 def _build_redirect_uri(request: Request) -> str:
     """根据当前请求构建 Zoaholic 直连 OAuth callback 地址。"""
-    # 修改原因：auto 模式需要把 provider 回调指向 Zoaholic 后端，且线上通常经过反向代理。
-    # 修改方式：优先读取 X-Forwarded-Proto 和 X-Forwarded-Host，缺失时回退到 request.url 与 Host 头。
-    # 目的：让 Google、Antigravity 等允许自定义 redirect_uri 的 provider 可以直连完成 token 交换。
-    scheme = _first_header_value(request.headers.get("x-forwarded-proto")) or request.url.scheme
+    client = getattr(request, "client", None)
+    peer_host = getattr(client, "host", None)
+    trust_forwarded = peer_host is None or _is_trusted_proxy(peer_host)
+    scheme = (
+        (_first_header_value(request.headers.get("x-forwarded-proto")) if trust_forwarded else "")
+        or request.url.scheme
+    )
     host = (
-        _first_header_value(request.headers.get("x-forwarded-host"))
+        (_first_header_value(request.headers.get("x-forwarded-host")) if trust_forwarded else "")
         or _first_header_value(request.headers.get("host"))
         or request.url.netloc
     )
@@ -104,10 +110,8 @@ def _oauth_error_page(title: str, message: str, status_code: int = 400) -> HTMLR
 
 def _oauth_success_page(key_id: str, state: str, provider: str, already_exists: bool = False) -> HTMLResponse:
     """生成 OAuth 成功提示页，并通知前端窗口刷新账号列表。"""
-    # 修改原因：callback 页面需要把新增账号标识和渠道名传回管理前端，but key_id/provider 不能直接拼进脚本字符串。
-    # 修改方式：HTML 展示部分使用 html.escape，postMessage 载荷先用 json.dumps 序列化，再转义脚本敏感字符。
-    # 目的：完成弹窗登录闭环，同时避免账号字符串中的特殊字符破坏 HTML、JavaScript 或 script 标签边界。
     safe_key_id = html.escape(key_id)
+    script_nonce = secrets.token_urlsafe(16)
     message_payload = (
         json.dumps(
             {"type": "oauth_callback_success", "key_id": key_id, "state": state, "provider": provider, "already_exists": already_exists},
@@ -117,7 +121,12 @@ def _oauth_success_page(key_id: str, state: str, provider: str, already_exists: 
         .replace("<", "\\u003c")
         .replace(">", "\\u003e")
     )
-    return HTMLResponse(f"""
+    csp_header = (
+        f"default-src 'self'; script-src 'nonce-{script_nonce}'; style-src 'unsafe-inline'; "
+        "object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
+    )
+    return HTMLResponse(
+        f"""
 <!DOCTYPE html>
 <html>
 <head><meta charset="utf-8"><title>登录成功</title>
@@ -135,15 +144,17 @@ def _oauth_success_page(key_id: str, state: str, provider: str, already_exists: 
   <p>账号 <span class="email">{safe_key_id}</span> 已添加到 Zoaholic</p>
   <p>此窗口将在 3 秒后自动关闭</p>
 </div>
-<script>
+<script nonce="{script_nonce}">
   if (window.opener) {{
-    window.opener.postMessage({message_payload}, '*');
+    window.opener.postMessage({message_payload}, window.location.origin);
   }}
   setTimeout(() => window.close(), 3000);
 </script>
 </body>
 </html>
-""")
+""",
+        headers={"Content-Security-Policy": csp_header},
+    )
 
 
 def _token_data_from_body(body: dict) -> dict:
@@ -551,13 +562,16 @@ async def oauth_authorize(type: str, provider: str, request: Request, mode: str 
             getattr(oauth_provider, "localhost_redirect_uri", "http://localhost:8080/callback"),
         )
     else:
-        # 修改原因：auto 模式需要 provider 直接回跳 Zoaholic 后端 callback 端点。
-        # 修改方式：从当前请求和代理头动态生成 {scheme}://{host}/v1/oauth/callback。
-        # 目的：后端收到回调后可以直接换 token，并通过成功页 postMessage 通知管理前端。
-        if origin and origin.startswith("http"):
-            redirect_uri = f"{origin.rstrip('/')}/v1/oauth/callback"
+        default_redirect = _build_redirect_uri(request)
+        if origin and origin.startswith(("http://", "https://")):
+            parsed_origin = urlparse(origin)
+            parsed_default = urlparse(default_redirect)
+            if parsed_origin.netloc and parsed_origin.netloc.lower() == parsed_default.netloc.lower():
+                redirect_uri = f"{parsed_origin.scheme}://{parsed_origin.netloc}/v1/oauth/callback"
+            else:
+                redirect_uri = default_redirect
         else:
-            redirect_uri = _build_redirect_uri(request)
+            redirect_uri = default_redirect
 
     auth_url, verifier = oauth_provider.build_auth_url(state, redirect_uri)
     created_at = time.time()
@@ -630,7 +644,7 @@ async def oauth_exchange(request: Request):
                 code_verifier=flow["verifier"],
             )
     except Exception as exc:
-        return JSONResponse({"error": f"Token exchange failed: {exc}"}, status_code=500)
+        return JSONResponse({"error": f"Token exchange failed: {scrub_sensitive_error_text(str(exc))}"}, status_code=500)
 
     # 修改原因：渠道 api_keys 需要保存稳定可读的账号标识，Codex token 中通常能解析出邮箱。
     # 修改方式：优先使用 token_data.email；缺失时生成 oauth_ 前缀的短随机标识，并按 channel_id 注册。
@@ -689,7 +703,7 @@ async def oauth_callback(code: str, state: str, request: Request):
                 code_verifier=flow["verifier"],
             )
     except Exception as exc:
-        return _oauth_error_page("授权失败", f"换取 token 出错: {exc}", status_code=500)
+        return _oauth_error_page("授权失败", f"换取 token 出错: {scrub_sensitive_error_text(str(exc))}", status_code=500)
 
     # 修改原因：渠道 api_keys 需要保存稳定可读的账号标识，Codex token 中通常能解析出邮箱。
     # 修改方式：优先使用 token_data.email；缺失时生成 oauth_ 前缀的短随机标识，并按 pending flow 中的 provider 注册。

@@ -121,3 +121,43 @@ def test_antigravity_engine_skips_privacy_scrub():
 def test_legacy_single_argument_signature_still_works():
     out = _filter_passthrough_headers({"cookie": "s=1", "accept": "a"})
     assert _lower_keys(out) == {"accept"}
+
+
+def test_passthrough_strips_connection_nominated_headers():
+    out = _filter_passthrough_headers(
+        {
+            "Connection": "keep-alive, X-Proxy-Hop, Accept",
+            "X-Proxy-Hop": "drop-me",
+            "Accept": "application/json",
+            "X-Custom-Ok": "1",
+        },
+        {"engine": "gemini"},
+    )
+    got = _lower_keys(out)
+    assert "x-proxy-hop" not in got
+    assert "accept" not in got
+    assert "x-custom-ok" in got
+    assert "connection" in got
+
+
+def test_client_manager_rejects_upstream_cookies_by_default():
+    import asyncio
+    import httpx
+    from core.client_manager import ClientManager
+
+    async def _check() -> None:
+        mgr = ClientManager()
+        try:
+            async with mgr.get_client("https://generativelanguage.googleapis.com") as client:
+                resp = httpx.Response(
+                    200,
+                    headers=[("set-cookie", "__cf_bm=leak123; Path=/; Domain=.googleapis.com")],
+                    request=httpx.Request("POST", "https://generativelanguage.googleapis.com/v1beta/models/m:generateContent"),
+                )
+                client.cookies.extract_cookies(resp)
+                assert len(client.cookies.jar) == 0
+        finally:
+            await mgr.close()
+
+    asyncio.run(_check())
+
