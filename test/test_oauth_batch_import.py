@@ -112,7 +112,7 @@ async def test_batch_import_continues_after_refresh_failure_and_marks_existing_a
             self._providers = {"codex": Provider()}
             self.register_calls = []
 
-        async def refresh_provider(self, type_name: str, credential: dict) -> dict:
+        async def refresh_provider(self, type_name: str, credential: dict, channel_id: str | None = None) -> dict:
             return await self._providers[type_name].refresh_token(credential)
 
         async def register(self, channel_id: str, key_id: str, type_name: str, token_data: dict):

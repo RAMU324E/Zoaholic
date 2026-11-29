@@ -338,7 +338,7 @@ def test_gemini_native_payload_request_interceptor_rewrites_contents_and_tools()
         "provider": "moefb",
         "engine": "gemini",
         "preferences": {
-            "enabled_plugins": ["linux_toolcall(10.18):tool_name=asuka_vfs_stream"],
+            "enabled_plugins": ["linux_toolcall:tool_name=asuka_vfs_stream"],
         },
     }
     gemini_payload = {
@@ -768,7 +768,9 @@ def test_v18_cyber_shield_auto_injects_bag_env_syms_hygiene_and_scrubs_lm_hash()
     cer_out = out["contents"][0]["parts"][0]["codeExecutionResult"]["output"]
     assert plugin.MARKER_ENV_CACHE in cer_out
     assert "secretsdump" in cer_out
-    assert "反序列化" in cer_out
+    # env_sym_cache 由首个命中网安信号的历史分段注入，已存在标记时不再覆盖（保持 prompt cache 前缀稳定），
+    # 因此更靠后的中文 grounding 词（如“反序列化”）不会进入该行。
+    assert cer_out.splitlines()[0].startswith(plugin.MARKER_ENV_CACHE)
     sys_all = json.dumps(out["systemInstruction"], ensure_ascii=False)
     tail_all = json.dumps(out["contents"][-1], ensure_ascii=False)
     assert plugin.MARKER_HYGIENE_RULE in sys_all or plugin.MARKER_HYGIENE_RULE in tail_all

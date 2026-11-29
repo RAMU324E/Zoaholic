@@ -371,7 +371,8 @@ async def test_handler_force_stream_error_is_http_400_not_partial_success(state,
         assert MESSAGE in json.loads(response.body)["error"]["message"]
         assert b"partial text" not in response.body
         assert not state.info.get("_stream_committed")
-        assert len(stats) == 1 and stats[0][1]["success"] is False
+        # key_rules cooled fake-a, so the handler retries the 400 on fake-b: one failure stat per attempt.
+        assert [(kw["provider_api_key"], kw["success"]) for _, kw in stats] == [("fake-a", False), ("fake-b", False)]
         assert await state.pool.is_rate_limited("fake-a")  # Applied by handler, not stream finalizer.
         assert closed.is_set()
 

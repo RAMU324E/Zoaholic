@@ -302,6 +302,7 @@ async def test_dashboard_overview_key_usage_and_filter_linkage(monkeypatch):
         key_hash=None,
         tz_offset_minutes=-480,
         recent_limit=60,
+        include_ttft=False,
     )
     raw_body_all = res_all.body.decode("utf-8")
     assert raw_key_alpha not in raw_body_all
@@ -336,6 +337,7 @@ async def test_dashboard_overview_key_usage_and_filter_linkage(monkeypatch):
         key_hash=hash_beta,
         tz_offset_minutes=-480,
         recent_limit=60,
+        include_ttft=False,
     )
     data_beta = json.loads(res_beta.body.decode("utf-8"))
     assert len(data_beta["available_keys"]) == 2
@@ -357,7 +359,7 @@ async def test_dashboard_overview_key_usage_and_filter_linkage(monkeypatch):
     zero = await stats_route.get_dashboard_overview(
         request=SimpleNamespace(app=fake_app), token='admin-token', range_key='24h',
         start_datetime=None, end_datetime=None, model=None, provider=None, key_hash=None,
-        tz_offset_minutes=-480, recent_limit=60,
+        tz_offset_minutes=-480, recent_limit=60, include_ttft=False,
     )
     zero_data = json.loads(zero.body)
     assert zero_data['summary']['total_tokens'] == 16000

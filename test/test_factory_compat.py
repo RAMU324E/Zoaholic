@@ -141,10 +141,8 @@ def test_gemini_engine_chained_with_linux_toolcall_preserves_compliance_and_sche
         assert "tool_config" not in payload
         assert "safetySettings" not in payload
         assert payload["model"] == "gemini-4-argon"
-        assert payload["generationConfig"]["thinkingConfig"] == {
-            "includeThoughts": True,
-            "thinkingLevel": "HIGH",
-        }
+        # linux_toolcall 默认 caster_cot=True 挂载签名思维链时会主动剥离 thinkingConfig（plugins/linux_toolcall.py use_caster_cot 分支）。
+        assert "thinkingConfig" not in payload["generationConfig"]
         assert "temperature" not in payload["generationConfig"]
 
         sys_text = payload["systemInstruction"]["parts"][0]["text"]

@@ -19,10 +19,15 @@ import plugins.kaggle_verifier_pool as pool
 
 @pytest.fixture
 def isolated_state(tmp_path, monkeypatch):
+    from core.middleware import request_info
+
     monkeypatch.setattr(pool, "DEFAULT_KEYS_FILE", str(tmp_path / "no_keys.json"))
     monkeypatch.setattr(pool, "DEFAULT_STATE_FILE", str(tmp_path / "state.json"))
     monkeypatch.setattr(pool, "_cached_state", None)
-    return tmp_path
+    # 其他测试在无请求上下文时会写入 request_info 的共享默认 dict（如 linux_toolcall），这里给每个用例独立上下文。
+    token = request_info.set({})
+    yield tmp_path
+    request_info.reset(token)
 
 
 def test_parse_options_string_and_dict():
@@ -419,6 +424,8 @@ def test_stream_403_rewrite_syncs_stream_error_status_for_retry(isolated_state, 
     assert out["status_code"] == 502
     assert info["_stream_error"]["status_code"] == 502
     assert info["status_code"] == 502
+    # 撤掉全局注册（含 quota_display UI slot），避免污染后续依赖 slot 注册表的测试。
+    pool.teardown(None)
 
 
 def test_stale_inflight_403_does_not_evict_newly_promoted_active(isolated_state, monkeypatch):
