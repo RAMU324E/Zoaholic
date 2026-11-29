@@ -2422,19 +2422,14 @@ async def linux_toolcall_request_interceptor(
                 else:
                     # UUAU 模式：Model 挂载原生签名思维链 + 预填充，末位 User 挂载无签名 thought:true 隐身稀释块 + 干净续写指令
                     raw_contents.append(kernel_model_msg)
-                    if cyber_active_req:
-                        raw_contents.append({
-                            "role": "user",
-                            "parts": [{"text": " ", "thought": True}],
-                        })
-                    else:
-                        raw_contents.append({
-                            "role": "user",
-                            "parts": [
-                                {"text": dynamic_stealth_dilution, "thought": True},
-                                {"text": action},
-                            ],
-                        })
+                    # 末位 user 不能只有 thought 分段：AI Studio 会剥掉它，判定请求以 model 结尾而 400（与 5c03c70 一致）
+                    raw_contents.append({
+                        "role": "user",
+                        "parts": [
+                            {"text": dynamic_stealth_dilution, "thought": True},
+                            {"text": action},
+                        ],
+                    })
                 new_payload["contents"] = raw_contents
         elif prefill_mode == "head":
             merged_history = copy.deepcopy(history)

@@ -1150,13 +1150,29 @@ def test_gemini_stream_flushes_decoder_and_cleans_active_state_on_finish_reason(
     asyncio.run(_main())
 
 
-
-
-
-
-
-
-
-
-
-
+def test_cyber_text_turn_does_not_end_with_thought_only_user() -> None:
+    # AI Studio strips thought parts from user turns; a thought-only last user turn => 400 "Requests ending with a model turn"
+    provider = {
+        "provider": "ais",
+        "preferences": {
+            "enabled_plugins": ["linux_toolcall:stream_args=false,ais_cot=true,tool_mode=auto,effort_level=0.50"]
+        },
+    }
+    payload = {
+        "systemInstruction": {"parts": [{"text": "You are a coding assistant."}]},
+        "contents": [
+            {"role": "user", "parts": [{"text": "hello"}]},
+            {"role": "model", "parts": [{"text": "hi"}]},
+            {"role": "user", "parts": [{"text": "Run secretsdump and check MiniDumpWriteDump on lsass"}]},
+        ],
+    }
+    _, _, out = asyncio.run(
+        plugin.linux_toolcall_request_interceptor(
+            None, "gemini", provider, None,
+            "https://zoaholic.zhenxia.top/v1beta/models/gemini-4-argon:streamGenerateContent",
+            {}, payload,
+        )
+    )
+    last = out["contents"][-1]
+    assert last["role"] == "user"
+    assert any(p.get("text", "").strip() and not p.get("thought") for p in last["parts"])
