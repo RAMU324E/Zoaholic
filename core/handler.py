@@ -31,6 +31,17 @@ from typing import Dict, Union, Optional, Any, Callable, List, TYPE_CHECKING
 
 import httpx
 from fastapi import HTTPException, BackgroundTasks
+
+try:
+    from python_socks._errors import ProxyException as _SocksProxyException, ProxyTimeoutError as _SocksProxyTimeoutError
+except ImportError:  # pragma: no cover
+    _SocksProxyException = ()  # type: ignore[assignment]
+    _SocksProxyTimeoutError = ()  # type: ignore[assignment]
+try:
+    import socksio as _socksio
+    _SocksioError: Any = _socksio.SOCKSError
+except ImportError:  # pragma: no cover
+    _SocksioError = ()
 from fastapi.responses import JSONResponse
 from starlette.responses import Response
 
@@ -745,7 +756,10 @@ class ModelRequestHandler:
                 enabled_int = int(enabled)
             except (TypeError, ValueError):
                 enabled_int = 0
-            provider_key_budgets[name] = max(1, enabled_int)
+            # kaggle_verifier_pool 内部自带热备与多活跃号池，即使渠道 api 列表当前仅 1 个启用项，也至少保留 3 次尝试以支持换号重试。
+            ep = safe_get(p, 'preferences', 'enabled_plugins', default=None) or []
+            min_slots = 3 if any(str(x).split(":", 1)[0].strip() == "kaggle_verifier_pool" for x in ep) else 1
+            provider_key_budgets[name] = max(min_slots, enabled_int)
             return provider_key_budgets[name]
 
         def _calc_retry_count(providers: List[Dict[str, Any]]) -> int:
@@ -936,14 +950,26 @@ class ModelRequestHandler:
                         index = grp_end
                     continue
 
-            # 不可用渠道不复制请求体，也不执行渠道入站插件。
-            attempt_request_data = _clone_request_data_for_channel_attempt(request_data)
+            # 仅在确实启用渠道入站插件时深拷贝，多候选但无插件时只做浅拷贝保护顶层字段（如 stream 覆写）
+            provider_enabled_plugins = safe_get(provider, 'preferences', 'enabled_plugins', default=None)
+            attempt_request_data = request_data
             try:
-                from core.plugins.interceptors import apply_channel_inbound_interceptors
-                provider_enabled_plugins = safe_get(provider, 'preferences', 'enabled_plugins', default=None)
-                attempt_request_data = await apply_channel_inbound_interceptors(
-                    attempt_request_data, None, provider, _interceptor_api_key_info, provider_enabled_plugins
-                )
+                from core.plugins.interceptors import get_interceptor_registry
+                _reg = get_interceptor_registry()
+                if _reg._channel_inbound_interceptors and provider_enabled_plugins:
+                    attempt_request_data = _clone_request_data_for_channel_attempt(request_data)
+                    attempt_request_data = await _reg.apply_channel_inbound_interceptors(
+                        attempt_request_data, None, provider, _interceptor_api_key_info, provider_enabled_plugins
+                    )
+                elif _reg._channel_inbound_interceptors and any(
+                    i.enabled and not i.plugin_name for i in _reg._channel_inbound_interceptors.values()
+                ):
+                    attempt_request_data = _clone_request_data_for_channel_attempt(request_data)
+                    attempt_request_data = await _reg.apply_channel_inbound_interceptors(
+                        attempt_request_data, None, provider, _interceptor_api_key_info, provider_enabled_plugins
+                    )
+                elif num_matching_providers > 1 and hasattr(request_data, "model_copy"):
+                    attempt_request_data = request_data.model_copy(deep=False)
             except Exception as _channel_inbound_err:
                 logger.warning(f"Channel inbound interceptors error for provider {provider_name}: {_channel_inbound_err}")
 
@@ -1143,9 +1169,12 @@ class ModelRequestHandler:
                                      if request_obj is not None else (stream_header_timeout or local_timeout_value))
                     error_message = (str(e) if "Stream header/first-byte timeout" in str(e)
                                      else f"Request timed out after {timeout_value} seconds")
-                elif isinstance(e, httpx.ConnectError):
-                    status_code = 503  # Service Unavailable
-                    error_message = "Unable to connect to service"
+                elif isinstance(e, _SocksProxyTimeoutError):
+                    status_code = 504  # Gateway Timeout (SOCKS5 handshake/connect timeout)
+                    error_message = "Upstream proxy timed out"
+                elif isinstance(e, (httpx.ConnectError, httpx.ProxyError, _SocksProxyException, _SocksioError)):
+                    status_code = 502 if isinstance(e, (httpx.ProxyError, _SocksProxyException, _SocksioError)) else 503
+                    error_message = "Upstream proxy error" if status_code == 502 else "Unable to connect to service"
                 elif isinstance(e, httpx.ReadError):
                     status_code = 502  # Bad Gateway
                     error_message = "Network read error"
@@ -1203,9 +1232,10 @@ class ModelRequestHandler:
                     if any(sig in _err_lower for sig in (
                         '<!doctype', '<html', 'cloudflare', 'cf-ray',
                         '<head><title>', 'nginx', 'access denied',
+                        "your token can't be used from this ip address",
                     )):
                         logger.info(
-                            f"[cdn_403_fix] Remapping CDN {status_code}→502 for provider {provider.get('provider','?')}, "
+                            f"[cdn_403_fix] Remapping CDN/IP-bound {status_code}→502 for provider {provider.get('provider','?')}, "
                             f"error starts with: {scrub_sensitive_error_text(error_message, error_secrets)[:80]!r}"
                         )
                         status_code = 502
@@ -1393,6 +1423,7 @@ class ModelRequestHandler:
                     and not is_current_byok_request
                     and (
                         status_code not in [400, 413, 401, 403]
+                        or key_rule_disabled_current
                         or urlparse(provider.get('base_url', '')).netloc == 'models.inference.ai.azure.com'
                     )
                 )

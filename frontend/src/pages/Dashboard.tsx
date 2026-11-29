@@ -51,6 +51,7 @@ interface OverviewSummary {
   success_rate: number;
   avg_speed_tok_s: number;
   peak_speed_tok_s: number;
+  include_ttft?: boolean;
   avg_process_time: number;
   avg_first_response_time: number;
   p90_first_response_time: number;
@@ -773,6 +774,15 @@ export default function Dashboard() {
   const [tableSearch, setTableSearch] = useState('');
   const [showAllBreakdownRows, setShowAllBreakdownRows] = useState(false);
 
+  // TPS 口径切换：false = 去首字纯解码速度，true = 含首字(TTFT)端到端速度
+  const [includeTtft, setIncludeTtft] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('zoa_dashboard_include_ttft') === '1';
+    } catch {
+      return false;
+    }
+  });
+
   // 后端数据状态
   const [loading, setLoading] = useState(true);
   const [summary, setSummary] = useState<OverviewSummary | null>(null);
@@ -809,6 +819,18 @@ export default function Dashboard() {
     });
   }, []);
 
+  const toggleIncludeTtft = useCallback(() => {
+    setIncludeTtft(prev => {
+      const next = !prev;
+      try {
+        localStorage.setItem('zoa_dashboard_include_ttft', next ? '1' : '0');
+      } catch {
+        // ignore storage errors
+      }
+      return next;
+    });
+  }, []);
+
   const fetchDashboard = useCallback(async (forceRefresh = false) => {
     if (!token) return;
     setLoading(true);
@@ -824,6 +846,7 @@ export default function Dashboard() {
     params.set('recent_limit', '35');
     // 首屏/主查询跳过 365 天热力图，使 KPI 与时序图毫秒级返回；热力图延后异步加载
     params.set('include_heatmap', 'false');
+    params.set('include_ttft', includeTtft ? 'true' : 'false');
     if (forceRefresh) params.set('force_refresh', 'true');
     if (customStart) params.set('start_datetime', new Date(customStart).toISOString());
     if (customEnd) params.set('end_datetime', new Date(customEnd).toISOString());
@@ -897,7 +920,7 @@ export default function Dashboard() {
     } finally {
       setLoading(false);
     }
-  }, [token, rangeKey, selectedModels, selectedProviders, selectedKeys, customStart, customEnd]);
+  }, [token, rangeKey, selectedModels, selectedProviders, selectedKeys, customStart, customEnd, includeTtft]);
 
   useEffect(() => {
     fetchDashboard(false);
@@ -1629,9 +1652,27 @@ export default function Dashboard() {
           {/* Card 3: 生成速度 */}
           <div className="bg-card border border-border/80 rounded-2xl p-3 sm:p-4 shadow-sm overflow-hidden flex flex-col justify-between min-h-[172px] sm:min-h-[212px] min-w-0">
             <div className="min-w-0">
-              <div className="flex items-center gap-1 sm:gap-1.5 text-[11px] sm:text-xs font-medium text-muted-foreground">
-                <span className="text-amber-400">⚡</span>
-                <span className="truncate">生成速度</span>
+              <div className="flex items-center justify-between gap-1 text-[11px] sm:text-xs font-medium text-muted-foreground">
+                <span className="inline-flex items-center gap-1 sm:gap-1.5 min-w-0">
+                  <span className="text-amber-400">⚡</span>
+                  <span className="truncate">生成速度</span>
+                </span>
+                <button
+                  type="button"
+                  onClick={toggleIncludeTtft}
+                  title={
+                    includeTtft
+                      ? '当前：含首字端到端 TPS（输出 / 总耗时），点击切换为去首字纯解码 TPS'
+                      : '当前：去首字纯解码 TPS（输出 / (总耗时-首字)），点击切换为含首字端到端 TPS'
+                  }
+                  className={`shrink-0 px-1.5 py-0.5 rounded-md border text-[10px] font-medium transition-colors ${
+                    includeTtft
+                      ? 'border-amber-500/40 bg-amber-500/15 text-amber-400 hover:bg-amber-500/25'
+                      : 'border-border/80 bg-muted/40 text-muted-foreground hover:text-foreground hover:bg-muted/70'
+                  }`}
+                >
+                  {includeTtft ? '含首字' : '去首字'}
+                </button>
               </div>
               <div className="mt-1.5 sm:mt-2 flex items-baseline gap-1 min-w-0">
                 <span className="text-2xl sm:text-3xl font-bold tracking-tight tabular-nums text-foreground truncate">

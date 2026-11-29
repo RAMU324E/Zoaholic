@@ -360,6 +360,7 @@ async def create_tables():
         await _create_tables_d1()
         return
 
+    needs_sqlite_vacuum = False
     async with db_engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
 
@@ -369,15 +370,7 @@ async def create_tables():
             current_av = (await conn.execute(text("PRAGMA auto_vacuum"))).scalar()
             if current_av != 2:
                 await conn.execute(text("PRAGMA auto_vacuum = INCREMENTAL"))
-                # auto_vacuum 切换需要 VACUUM 生效
-                raw_conn = await conn.get_raw_connection()
-                raw = raw_conn.dbapi_connection
-                if hasattr(raw, '_connection'):
-                    # aiosqlite wraps the real connection
-                    await raw._connection.execute("VACUUM")
-                else:
-                    raw.execute("VACUUM")
-                logger.info("SQLite auto_vacuum set to INCREMENTAL")
+                needs_sqlite_vacuum = True
 
         # 检查并添加缺失的列 - 扩展此简易迁移以支持 SQLite / PostgreSQL / TiDB(MySQL)
         db_type = (DB_TYPE or "sqlite").lower()
@@ -423,6 +416,43 @@ async def create_tables():
                 # 目的：让新部署和重启后的 SQLite 实例自动获得 Dashboard、日志列表和渠道分析所需索引。
                 for index_sql in STATS_PERFORMANCE_INDEX_SQLS:
                     await conn.execute(text(index_sql))
+            elif db_type == "postgres":
+                # PostgreSQL / CockroachDB：使用嵌套 SAVEPOINT 创建复合性能索引，异常不中断外层建表事务
+                for index_sql in STATS_PERFORMANCE_INDEX_SQLS:
+                    try:
+                        async with conn.begin_nested():
+                            await conn.execute(text(index_sql))
+                    except Exception as idx_err:
+                        logger.debug(f"Skipped PostgreSQL index migration ({idx_err})")
+            elif db_type == "mysql":
+                # MySQL / TiDB：检查缺失索引后按安全键长（< 3072 bytes）补齐高频复合索引
+                _mysql_perf_indexes = (
+                    ("request_stats", "idx_request_stats_ts_provider_model", "CREATE INDEX idx_request_stats_ts_provider_model ON request_stats(timestamp, provider, model)"),
+                    ("request_stats", "idx_request_stats_model_timestamp", "CREATE INDEX idx_request_stats_model_timestamp ON request_stats(model, timestamp)"),
+                    ("request_stats", "idx_request_stats_request_id", "CREATE INDEX idx_request_stats_request_id ON request_stats(request_id)"),
+                    ("request_stats", "idx_request_stats_ts_endpoint", "CREATE INDEX idx_request_stats_ts_endpoint ON request_stats(timestamp, endpoint)"),
+                    ("channel_stats", "idx_channel_stats_provider_model_timestamp_success", "CREATE INDEX idx_channel_stats_provider_model_timestamp_success ON channel_stats(provider, model, timestamp, success)"),
+                    ("channel_stats", "idx_channel_stats_provider_ts_key_success", "CREATE INDEX idx_channel_stats_provider_ts_key_success ON channel_stats(provider, timestamp, provider_api_key, success)"),
+                    ("channel_stats", "idx_channel_stats_ts_provider_success", "CREATE INDEX idx_channel_stats_ts_provider_success ON channel_stats(timestamp, provider, success)"),
+                )
+
+                def _ensure_mysql_perf_indexes(connection):
+                    insp = inspect(connection)
+                    existing_by_table: Dict[str, set] = {}
+                    for tbl, idx_name, create_sql in _mysql_perf_indexes:
+                        if tbl not in existing_by_table:
+                            try:
+                                existing_by_table[tbl] = {ix.get("name") for ix in insp.get_indexes(tbl)}
+                            except Exception:
+                                existing_by_table[tbl] = set()
+                        if idx_name not in existing_by_table[tbl]:
+                            try:
+                                connection.execute(text(create_sql))
+                                existing_by_table[tbl].add(idx_name)
+                            except Exception as idx_err:
+                                logger.debug(f"Skipped MySQL index {idx_name}: {idx_err}")
+
+                await conn.run_sync(_ensure_mysql_perf_indexes)
 
             # MySQL 专属：将 body 列从 TEXT (64KB) 升级到 MEDIUMTEXT (16MB)
             # v1.4.1 起默认保存请求/响应体，截断上限 100KB 超出 TEXT 容量
@@ -452,6 +482,12 @@ async def create_tables():
                                 break
 
                 await conn.run_sync(_upgrade_text_to_mediumtext)
+
+    if needs_sqlite_vacuum:
+        async with db_engine.connect() as vacuum_conn:
+            autocommit_conn = await vacuum_conn.execution_options(isolation_level="AUTOCOMMIT")
+            await autocommit_conn.execute(text("VACUUM"))
+            logger.info("SQLite auto_vacuum set to INCREMENTAL")
 
 
 # ============== 成本计算 ==============
@@ -851,7 +887,10 @@ async def _stats_consumer() -> None:
             while _stats_buffer and len(batch) < _STATS_BATCH_SIZE:
                 batch.append(_stats_buffer.popleft())
 
-            await _batch_write_stats(batch)
+            try:
+                await _batch_write_stats(batch)
+            except Exception as e:
+                logger.error(f"Stats consumer batch write error: {e}")
     except asyncio.CancelledError:
         while _stats_buffer:
             batch = []
@@ -861,8 +900,6 @@ async def _stats_consumer() -> None:
                 await _batch_write_stats(batch)
             except Exception:
                 pass
-    except Exception as e:
-        logger.error(f"Stats consumer crashed: {e}")
     finally:
         _stats_consumer_started = False
         _stats_flush_event = None

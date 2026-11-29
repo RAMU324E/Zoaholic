@@ -1135,46 +1135,10 @@ def _cap_max_tokens(payload: Dict[str, Any], cap: int) -> None:
         payload["max_tokens"] = cap
 
 
-def _fix_nested_array_items(node: Any) -> None:
-    """Ensure every JSON Schema type='array' has an 'items' field with its own 'items' if nested.
-
-    Kaggle's Go protobuf gateway rejects ``{"type": "array", "items": {"type": "array"}}``
-    when the inner array omits ``items``.
-    """
-    if isinstance(node, dict):
-        if str(node.get("type") or "").lower() == "array":
-            items = node.get("items")
-            if not isinstance(items, dict):
-                node["items"] = {"type": "string"}
-            else:
-                _fix_nested_array_items(items)
-        for v in list(node.values()):
-            if isinstance(v, (dict, list)):
-                _fix_nested_array_items(v)
-    elif isinstance(node, list):
-        for elem in node:
-            if isinstance(elem, (dict, list)):
-                _fix_nested_array_items(elem)
-
-
 def _sanitize_gemini_payload(payload: Dict[str, Any]) -> None:
-    """Strip empty systemInstruction parts, empty content parts ({}), and fix bare nested array schemas for Kaggle's Go protobuf gateway."""
+    """Strip empty systemInstruction parts that cause Kaggle's Go protobuf gateway to return HTTP 400."""
     if not isinstance(payload, dict):
         return
-    if "tools" in payload:
-        _fix_nested_array_items(payload["tools"])
-    contents = payload.get("contents")
-    if isinstance(contents, list):
-        for msg in contents:
-            if isinstance(msg, dict) and isinstance(msg.get("parts"), list):
-                cleaned_msg_parts = [
-                    p for p in msg["parts"]
-                    if isinstance(p, dict)
-                    and bool(set(p.keys()) - {"thought", "thoughtSignature", "thought_signature", "videoMetadata"})
-                    and not (set(p.keys()) <= {"text"} and p.get("text") == "")
-                ]
-                if cleaned_msg_parts:
-                    msg["parts"] = cleaned_msg_parts
     for key in ("systemInstruction", "system_instruction"):
         if key not in payload:
             continue

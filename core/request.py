@@ -74,19 +74,12 @@ def _prepend_system_prompt(request: RequestModel, system_prompt: str) -> Request
             else:
                 new_messages.append(msg)
         
-        # 创建新的请求对象
-        request_dict = request.model_dump(exclude={'messages'})
-        request_dict['messages'] = [m.model_dump() if hasattr(m, 'model_dump') else m for m in new_messages]
-        return RequestModel(**request_dict)
+        return request.model_copy(update={"messages": new_messages})
     else:
         # 如果没有 system 消息，在消息列表开头插入一个新的 system 消息
         system_message = Message(role="system", content=system_prompt)
-        new_messages = [system_message] + list(request.messages)
-        
-        # 创建新的请求对象
-        request_dict = request.model_dump(exclude={'messages'})
-        request_dict['messages'] = [m.model_dump() if hasattr(m, 'model_dump') else m for m in new_messages]
-        return RequestModel(**request_dict)
+        new_messages = [system_message, *request.messages]
+        return request.model_copy(update={"messages": new_messages})
 
 
 async def get_payload(request: RequestModel, engine, provider, api_key=None):
