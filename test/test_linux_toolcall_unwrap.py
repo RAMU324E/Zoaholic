@@ -1179,3 +1179,30 @@ def test_cyber_text_turn_does_not_end_with_thought_only_user() -> None:
     last = out["contents"][-1]
     assert last["role"] == "user"
     assert any(p.get("text", "").strip() and not p.get("thought") for p in last["parts"])
+
+
+def test_vertex_4c_4h_signatures_and_multimodal_dilution_and_tail_glitch_strip() -> None:
+    # 1. Vertex 4-carbon single-tool auto-selects VERTEX_4C_UNIVERSAL_THOUGHT_SIG
+    _, _, out_4c = asyncio.run(
+        plugin.linux_toolcall_request_interceptor(
+            None, "gemini", {"preferences": {"enabled_plugins": ["linux_toolcall"]}}, None,
+            "https://aiplatform.googleapis.com/v1/projects/p/locations/global/publishers/google/models/gemini-4-carbon:streamGenerateContent",
+            {}, {"contents": [{"role": "user", "parts": [{"text": "hi"}]}]},
+        )
+    )
+    assert out_4c["contents"][-2]["parts"][0]["thoughtSignature"] == plugin.VERTEX_4C_UNIVERSAL_THOUGHT_SIG
+
+    # 2. Vertex 4-hydrogen single-tool auto-selects VERTEX_4H_UNIVERSAL_THOUGHT_SIG & includes IMAGE_STEALTH_DILUTION_TEXT when media present
+    _, _, out_4h = asyncio.run(
+        plugin.linux_toolcall_request_interceptor(
+            None, "gemini", {"preferences": {"enabled_plugins": ["linux_toolcall"]}}, None,
+            "https://aiplatform.googleapis.com/v1/projects/p/locations/global/publishers/google/models/gemini-4-hydrogen:streamGenerateContent",
+            {}, {"contents": [{"role": "user", "parts": [{"text": "look"}, {"inlineData": {"mimeType": "image/png", "data": "AA=="}}]}]},
+        )
+    )
+    assert out_4h["contents"][-2]["parts"][0]["thoughtSignature"] == plugin.VERTEX_4H_UNIVERSAL_THOUGHT_SIG
+    assert plugin.IMAGE_STEALTH_DILUTION_TEXT in out_4h["contents"][-1]["parts"][0]["text"]
+
+    # 3. Tail glitch cleaner strips !}!} and </zhaiyao>!}!}
+    assert plugin._strip_tunnel_tail_glitch("正常正文!}!}") == "正常正文"
+    assert plugin._strip_tunnel_tail_glitch("摘要</zhaiyao>!}Body-end") == "摘要</zhaiyao>"
