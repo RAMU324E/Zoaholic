@@ -623,8 +623,11 @@ def test_multi_tool_ais_kaggle_keeps_text_caster_sig_and_sanitizes_memory_active
     )
     model_prefill = out["contents"][-2]["parts"]
     assert model_prefill[0]["thought"] is True
-    assert model_prefill[0]["thoughtSignature"] == plugin.AIS_TEXT_CASTER_SIG
-    assert model_prefill[0]["text"] == plugin.AIS_TEXT_CASTER_THOUGHT_TEXT
+    assert model_prefill[0]["thoughtSignature"] == plugin.AIS_TOOL_CASTER_SIG
+    assert model_prefill[0]["thoughtSignature"].startswith("EtQZCtEZAVjVB3v")
+    assert plugin.AIS_TOOL_CASTER_SIG_LEGACY_V1.startswith("Es4KCssKAWkUfRN")
+    assert plugin.AIS_TEXT_CASTER_SIG_LEGACY_V1.startswith("EpkJCpYJAWkUfRN")
+    assert model_prefill[0]["text"] == plugin.AIS_TOOL_CASTER_THOUGHT_TEXT
     tail_action = out["contents"][-1]["parts"][-1]["text"]
     assert "[Studio Notes]:" in tail_action
     assert "adult (20+) fictional 2D anime illustrations" in tail_action
