@@ -19,16 +19,44 @@ def _b64url_decode(data: str) -> bytes:
 
 
 _CACHED_SECRET: Optional[str] = None
+_CACHED_PASSWORD_FINGERPRINT: Optional[str] = None
+_REVOKED_BEFORE_UNIX: int = 0
 LEGACY_JWT_SECRET = "dev-insecure-jwt-secret"
+
+
+def compute_password_fingerprint(password_hash: Optional[str]) -> Optional[str]:
+    """根据管理员 password_hash 计算短指纹，用于在改密后自动令旧 JWT 失效。"""
+    cleaned = (password_hash or "").strip()
+    if not cleaned:
+        return None
+    return hashlib.sha256(cleaned.encode("utf-8")).hexdigest()[:16]
+
+
+def set_admin_password_fingerprint(password_hash: Optional[str]) -> None:
+    """设置当前进程缓存的管理员密码哈希指纹。"""
+    global _CACHED_PASSWORD_FINGERPRINT
+    _CACHED_PASSWORD_FINGERPRINT = compute_password_fingerprint(password_hash)
+
+
+def revoke_admin_jwts(before_unix: Optional[int] = None) -> int:
+    """吊销指定时间戳（默认当前时刻）及之前签发的所有 Admin JWT。"""
+    global _REVOKED_BEFORE_UNIX
+    target = int(before_unix) if before_unix is not None else int(time.time())
+    if target > _REVOKED_BEFORE_UNIX:
+        _REVOKED_BEFORE_UNIX = target
+    return _REVOKED_BEFORE_UNIX
 
 
 def set_jwt_secret(secret: str) -> None:
     """设置当前进程使用的 JWT 签名密钥（通常由启动阶段从 DB/文件加载后注入）。"""
 
-    global _CACHED_SECRET
+    global _CACHED_SECRET, _CACHED_PASSWORD_FINGERPRINT, _REVOKED_BEFORE_UNIX
     secret = (secret or "").strip()
     if not secret or secret == LEGACY_JWT_SECRET:
         raise ValueError("A trusted JWT signing secret is required")
+    if _CACHED_SECRET != secret:
+        _CACHED_PASSWORD_FINGERPRINT = None
+        _REVOKED_BEFORE_UNIX = 0
     _CACHED_SECRET = secret
 
 
@@ -52,6 +80,8 @@ def issue_jwt(payload: Dict[str, Any], *, expires_in_seconds: int = 7 * 24 * 360
     full_payload = dict(payload)
     full_payload.setdefault("iat", now)
     full_payload.setdefault("exp", now + int(expires_in_seconds))
+    if str(full_payload.get("role", "")).lower() == "admin" and _CACHED_PASSWORD_FINGERPRINT:
+        full_payload.setdefault("pwd_fp", _CACHED_PASSWORD_FINGERPRINT)
 
     header_b64 = _b64url_encode(json.dumps(header, separators=(",", ":")).encode("utf-8"))
     payload_b64 = _b64url_encode(json.dumps(full_payload, separators=(",", ":")).encode("utf-8"))
@@ -63,12 +93,30 @@ def issue_jwt(payload: Dict[str, Any], *, expires_in_seconds: int = 7 * 24 * 360
     return f"{header_b64}.{payload_b64}.{sig_b64}"
 
 
+_MAX_JWT_TOKEN_LENGTH = 4096
+_MAX_JWT_HEADER_B64_LENGTH = 256
+_MAX_JWT_SIG_B64_LENGTH = 128
+
+
 def decode_jwt(token: str) -> Optional[Dict[str, Any]]:
-    if not token or token.count(".") != 2:
+    if (
+        not isinstance(token, str)
+        or not token
+        or len(token) > _MAX_JWT_TOKEN_LENGTH
+        or token.count(".") != 2
+    ):
         return None
 
     try:
         header_b64, payload_b64, sig_b64 = token.split(".", 2)
+        if (
+            not header_b64
+            or not payload_b64
+            or not sig_b64
+            or len(header_b64) > _MAX_JWT_HEADER_B64_LENGTH
+            or len(sig_b64) > _MAX_JWT_SIG_B64_LENGTH
+        ):
+            return None
         header = json.loads(_b64url_decode(header_b64).decode("utf-8"))
         if not isinstance(header, dict) or header.get("alg") != "HS256":
             return None
@@ -90,6 +138,16 @@ def decode_jwt(token: str) -> Optional[Dict[str, Any]]:
             return None
         if time.time() >= exp:
             return None
+
+        iat = payload.get("iat")
+        if _REVOKED_BEFORE_UNIX > 0:
+            if isinstance(iat, bool) or not isinstance(iat, (int, float)) or int(iat) <= _REVOKED_BEFORE_UNIX:
+                return None
+
+        if str(payload.get("role", "")).lower() == "admin" and _CACHED_PASSWORD_FINGERPRINT:
+            token_fp = payload.get("pwd_fp")
+            if not isinstance(token_fp, str) or not hmac.compare_digest(token_fp, _CACHED_PASSWORD_FINGERPRINT):
+                return None
 
         return payload
     except Exception:

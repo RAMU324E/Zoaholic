@@ -63,8 +63,10 @@ def _authenticate(websocket: WebSocket) -> tuple[Optional[int], Optional[str], O
     from core.auth import authenticate_api_key_token
     from core.middleware import get_api_key_from_headers
 
-    headers = [(k.lower().encode("latin-1"), v.encode("latin-1"))
-               for k, v in websocket.headers.items()]
+    headers = [
+        (k.lower().encode("latin-1", errors="ignore"), v.encode("latin-1", errors="ignore"))
+        for k, v in websocket.headers.items()
+    ]
     token = get_api_key_from_headers(headers)
     client_ip = _get_client_ip(websocket)
 
@@ -73,13 +75,22 @@ def _authenticate(websocket: WebSocket) -> tuple[Optional[int], Optional[str], O
     except HTTPException as exc:
         detail = exc.detail
         if isinstance(detail, dict):
-            msg = str((detail.get("error") or {}).get("message") or "IP is blocked")
+            nested = detail.get("error")
+            msg = str(
+                (nested.get("message") if isinstance(nested, dict) else None)
+                or detail.get("message")
+                or "IP is blocked"
+            )
         else:
             msg = str(detail or "Unauthorized")
-        return None, None, msg
+        return None, None, msg[:120]
 
     api_list = getattr(app.state, "api_list", [])
-    token_for_stats = api_list[api_index] if 0 <= api_index < len(api_list) else token
+    ws_state = getattr(websocket, "state", None)
+    token_for_stats = (
+        getattr(ws_state, "authenticated_token", None)
+        or (api_list[api_index] if 0 <= api_index < len(api_list) else "unknown")
+    )
     return api_index, token_for_stats, None
 
 
@@ -362,6 +373,14 @@ async def _handle_response_create(websocket: WebSocket, payload: dict, api_index
         # 目的：_try_extract_usage 能通过 get_dialect 找到正确的 parse_usage，token 统计正常入库。
         "dialect_id": "openai-responses",
     }
+    from core.byok import get_byok_real_key, get_byok_template_key
+    from core.key_hierarchy import snapshot_key_ancestry
+    byok_real = get_byok_real_key()
+    byok_tpl = get_byok_template_key()
+    if byok_real:
+        request_info_data["_byok_real_key"] = byok_real
+        request_info_data["_byok_template_key"] = byok_tpl or token
+    snapshot_key_ancestry(request_info_data, config['api_keys'][api_index])
     info_token = request_info.set(request_info_data)
     try:
         request_model = await parse_responses_request(payload, {}, {})
@@ -384,10 +403,12 @@ async def _handle_response_create(websocket: WebSocket, payload: dict, api_index
     except WebSocketDisconnect:
         raise
     except Exception as e:
+        from core.utils import scrub_sensitive_error_text
         status = getattr(e, "status_code", 500)
         detail = getattr(e, "detail", None) or str(e)
-        logger.warning(f"[ws-responses] frame handling error: {status} {detail}")
-        await _send_error_frame(websocket, status if isinstance(status, int) else 500, str(detail))
+        safe_detail = scrub_sensitive_error_text(str(detail))
+        logger.warning(f"[ws-responses] frame handling error: {status} {safe_detail}")
+        await _send_error_frame(websocket, status if isinstance(status, int) else 500, safe_detail)
     finally:
         request_info.reset(info_token)
 
@@ -397,66 +418,75 @@ async def _handle_response_create(websocket: WebSocket, payload: dict, api_index
 @router.websocket("/v1/responses")
 async def responses_websocket(websocket: WebSocket) -> None:
     """Responses API WebSocket mode 端点，协议与 OpenAI 官方一致。"""
-    from core.initialization import ensure_initialized
     from fastapi import HTTPException
+    from core.byok import reset_byok_context, set_byok_context
+    from core.initialization import ensure_initialized
     try:
         await ensure_initialized(websocket.app)
     except HTTPException:
         await websocket.close(code=1008, reason="Instance is not initialized")
         return
-    api_index, token, error_msg = _authenticate(websocket)
-    if api_index is None:
-        # 1008 Policy Violation：与官方 Codex 客户端对策略拒绝的处理一致
-        await websocket.close(code=1008, reason=error_msg or "Unauthorized")
-        return
 
-    await websocket.accept()
-    client_ip = _get_client_ip(websocket)
-    logger.info(f"[ws-responses] client connected: ip={client_ip} key_index={api_index}")
-
+    byok_ctx = set_byok_context(None, None)
     try:
-        while True:
-            raw = await websocket.receive_text()
-            if len(raw.encode("utf-8")) > MAX_WS_FRAME_BYTES:
-                await _send_error_frame(websocket, 413, "frame payload too large", code="payload_too_large")
-                continue
-            try:
-                frame = json_loads(raw)
-            except Exception:
-                await _send_error_frame(websocket, 400, "invalid JSON frame")
-                continue
-            if not isinstance(frame, dict):
-                await _send_error_frame(websocket, 400, "frame must be a JSON object")
-                continue
+        api_index, token, error_msg = _authenticate(websocket)
+        if api_index is None:
+            # 1008 Policy Violation：与官方 Codex 客户端对策略拒绝的处理一致
+            await websocket.close(code=1008, reason=error_msg or "Unauthorized")
+            return
 
-            frame_type = frame.get("type")
-            if frame_type != "response.create":
-                await _send_error_frame(
-                    websocket, 400,
-                    f"unsupported frame type: {frame_type!r}",
-                )
-                continue
+        await websocket.accept()
+        client_ip = _get_client_ip(websocket)
+        logger.info(f"[ws-responses] client connected: ip={client_ip} key_index={api_index}")
 
-            payload = {k: v for k, v in frame.items() if k != "type"}
-            if not payload.get("model"):
-                await _send_error_frame(websocket, 400, "missing required field: model")
-                continue
+        try:
+            while True:
+                raw = await websocket.receive_text()
+                if len(raw.encode("utf-8", errors="ignore")) > MAX_WS_FRAME_BYTES:
+                    await _send_error_frame(websocket, 413, "frame payload too large", code="payload_too_large")
+                    continue
+                try:
+                    frame = json_loads(raw)
+                except Exception:
+                    await _send_error_frame(websocket, 400, "invalid JSON frame")
+                    continue
+                if not isinstance(frame, dict):
+                    await _send_error_frame(websocket, 400, "frame must be a JSON object")
+                    continue
 
-            from core.auth import rate_limiter
-            if await rate_limiter.is_rate_limited("global", websocket.app.state.global_rate_limit):
-                await _send_error_frame(websocket, 429, "Too many requests", code="rate_limit_exceeded")
-                continue
-            api_index, token, error_msg = _authenticate(websocket)
-            if api_index is None:
-                await _send_error_frame(websocket, 403, error_msg or "Unauthorized")
-                continue
-            await _handle_response_create(websocket, payload, api_index, token, client_ip)
-    except WebSocketDisconnect:
-        pass
-    except Exception as e:
-        logger.error(f"[ws-responses] connection error: {type(e).__name__}: {e}")
+                frame_type = frame.get("type")
+                if frame_type != "response.create":
+                    await _send_error_frame(
+                        websocket, 400,
+                        f"unsupported frame type: {frame_type!r}",
+                    )
+                    continue
+
+                payload = {k: v for k, v in frame.items() if k != "type"}
+                if not payload.get("model"):
+                    await _send_error_frame(websocket, 400, "missing required field: model")
+                    continue
+
+                from core.auth import rate_limiter, _DEFAULT_UNLIMITED_RATE
+                global_limit = getattr(websocket.app.state, "global_rate_limit", None)
+                if global_limit and global_limit != _DEFAULT_UNLIMITED_RATE and await rate_limiter.is_rate_limited("global", global_limit):
+                    await _send_error_frame(websocket, 429, "Too many requests", code="rate_limit_exceeded")
+                    continue
+
+                # A live connection must not retain an index across key reorder/disable/migration.
+                api_index, token, error_msg = _authenticate(websocket)
+                if api_index is None:
+                    await websocket.close(code=1008, reason=error_msg or "Unauthorized")
+                    return
+                await _handle_response_create(websocket, payload, api_index, token, client_ip)
+        except WebSocketDisconnect:
+            pass
+        except Exception as e:
+            logger.error(f"[ws-responses] connection error: {type(e).__name__}: {e}")
+        finally:
+            logger.info(f"[ws-responses] client disconnected: ip={client_ip}")
     finally:
-        logger.info(f"[ws-responses] client disconnected: ip={client_ip}")
+        reset_byok_context(byok_ctx)
 
 
 def register_ws_endpoint(app) -> None:

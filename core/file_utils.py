@@ -29,10 +29,10 @@ MAX_FILE_REDIRECTS = 5
 
 
 def parse_data_uri(data_uri: str) -> tuple[str, str]:
-    if not data_uri.startswith("data:"):
+    if not isinstance(data_uri, str) or not data_uri.startswith("data:") or "," not in data_uri:
         raise ValueError("Invalid data URI")
     header, data = data_uri.split(",", 1)
-    mime_type = header[5:].split(";")[0]
+    mime_type = header[5:].split(";")[0].strip() or "application/octet-stream"
     return mime_type, data
 
 
@@ -142,9 +142,16 @@ async def get_base64_file(file_url_or_data: str) -> tuple[str, str]:
             content_type = guess_mime_type(file_url_or_data)
         return build_data_uri(content_type, b64_data), content_type
     elif file_url_or_data.startswith("data:"):
-        mime_type, _ = parse_data_uri(file_url_or_data)
+        try:
+            mime_type, raw_data = parse_data_uri(file_url_or_data)
+        except ValueError:
+            raise HTTPException(400, "Invalid data URI") from None
+        if len(raw_data) * 3 // 4 > MAX_FILE_BYTES:
+            raise HTTPException(400, "File exceeds the 50 MiB download limit")
         return file_url_or_data, mime_type
     else:
         if "://" in file_url_or_data:
             raise HTTPException(400, "File URL must use HTTP or HTTPS")
+        if len(file_url_or_data) * 3 // 4 > MAX_FILE_BYTES:
+            raise HTTPException(400, "File exceeds the 50 MiB download limit")
         return file_url_or_data, "application/octet-stream"

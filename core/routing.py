@@ -4,6 +4,7 @@ Provider 匹配与调度模块
 包含模型规则解析、provider 列表生成、调度算法（加权轮询、彩票调度）、TPR 限制等功能。
 """
 
+import os
 import random
 from functools import lru_cache
 from typing import Dict, List, Optional, Any, Set, TYPE_CHECKING
@@ -211,7 +212,7 @@ def _filter_provider_list(
             p_groups = [p_groups]
         if not isinstance(p_groups, list) or not p_groups:
             p_groups = ['default']
-        if s_key.intersection(set(p_groups)):
+        if not s_key.isdisjoint(p_groups):
             filtered.append(p)
 
     return filtered
@@ -305,11 +306,21 @@ def lottery_scheduling(weights: Dict[str, int]) -> List[str]:
     return selections
 
 
+def _index_providers_by_name(providers: List[Dict[str, Any]]) -> Dict[str, List[Dict[str, Any]]]:
+    indexed: Dict[str, List[Dict[str, Any]]] = {}
+    for p in providers:
+        pname = p.get("provider")
+        if pname is not None:
+            indexed.setdefault(pname, []).append(p)
+    return indexed
+
+
 async def get_provider_rules(
     model_rule: str,
     config: Dict[str, Any],
     request_model: str,
-    app: "FastAPI"
+    app: "FastAPI",
+    _providers_by_name: Optional[Dict[str, List[Dict[str, Any]]]] = None,
 ) -> List[str]:
     """
     根据模型规则获取 provider 规则列表
@@ -368,16 +379,21 @@ async def get_provider_rules(
         else:
             provider_name, model_name_split = model_rule.split("/", 1)
             is_local_provider = is_local_api_key(provider_name) and provider_name in app.state.api_list
-            is_configured_provider = any(
-                provider.get("provider") == provider_name
-                for provider in config["providers"]
-            )
+            if _providers_by_name is not None:
+                candidate_providers = _providers_by_name.get(provider_name, ())
+            else:
+                candidate_providers = [
+                    provider for provider in config["providers"]
+                    if provider.get("provider") == provider_name
+                ]
+            is_configured_provider = bool(candidate_providers)
             if not is_local_provider and not is_configured_provider:
                 _append_literal_model_rules(provider_rules, model_rule, config, request_model, seen_rules)
                 return provider_rules
 
             models_list = []
             matched_provider = None
+            matched_model_dict: Optional[Dict[str, str]] = None
 
             # api_keys 中 api 为本地 Key 时，表示继承 api_keys，将 api_keys 中的 api key 当作渠道
             if is_local_provider:
@@ -386,37 +402,38 @@ async def get_provider_rules(
                 else:
                     models_list = []
             else:
-                for provider in config['providers']:
+                for provider in candidate_providers:
                     # 跳过禁用的渠道
                     if provider.get("enabled") is False:
                         continue
-                    if provider['provider'] == provider_name:
-                        model_dict = get_model_dict(provider)
-                        models_list.extend(list(model_dict.keys()))
-                        matched_provider = provider
+                    model_dict = get_model_dict(provider)
+                    models_list.extend(model_dict.keys())
+                    matched_provider = provider
+                    matched_model_dict = model_dict
 
+            models_set = set(models_list)
             pool_model = None
-            if matched_provider is not None:
+            if matched_provider is not None and matched_model_dict is not None:
                 pool_model = _get_pool_sharing_model_name(
                     matched_provider,
                     request_model,
-                    get_model_dict(matched_provider)
+                    matched_model_dict,
                 )
 
             if (
                 matched_provider is not None
                 and model_rule == request_model
-                and model_rule in models_list
+                and model_rule in models_set
             ):
                 _append_provider_rule(provider_rules, provider_name, model_rule, seen_rules)
 
             # api_keys 中 model 为 provider_name/* 时，表示所有模型都匹配
             if model_name_split == "*":
-                if "*" in models_list and not request_model.endswith("*"):
+                if "*" in models_set and not request_model.endswith("*"):
                     _append_provider_rule(provider_rules, provider_name, request_model, seen_rules)
-                elif request_model in models_list:
+                elif request_model in models_set:
                     _append_provider_rule(provider_rules, provider_name, request_model, seen_rules)
-                elif pool_model and pool_model in models_list:
+                elif pool_model and pool_model in models_set:
                     _append_provider_rule(provider_rules, provider_name, pool_model, seen_rules)
 
                 if request_model.endswith("*"):
@@ -428,7 +445,7 @@ async def get_provider_rules(
             # api_keys 中 model 为 provider_name/model_name 时，表示模型名完全匹配
             elif model_name_split == request_model \
             or (request_model.endswith("*") and model_name_split.startswith(request_model.rstrip("*"))):
-                if model_name_split in models_list:
+                if model_name_split in models_set:
                     _append_provider_rule(provider_rules, provider_name, model_name_split, seen_rules)
                 elif model_name_split == request_model and pool_model:
                     _append_provider_rule(provider_rules, provider_name, pool_model, seen_rules)
@@ -448,11 +465,23 @@ async def get_provider_rules(
     return provider_rules
 
 
+def _get_local_loopback_base_url() -> str:
+    raw_port = (os.getenv("PORT") or "8000").strip()
+    try:
+        port = int(raw_port)
+        if not (1 <= port <= 65535):
+            port = 8000
+    except ValueError:
+        port = 8000
+    return f"http://127.0.0.1:{port}/v1/chat/completions"
+
+
 def get_provider_list(
     provider_rules: List[str],
     config: Dict[str, Any],
     request_model: str,
     app: "FastAPI",
+    _providers_by_name: Optional[Dict[str, List[Dict[str, Any]]]] = None,
 ) -> List[Dict[str, Any]]:
     """
     根据 provider 规则列表生成 provider 配置列表
@@ -471,10 +500,13 @@ def get_provider_list(
         return provider_list
 
     # 预先按 provider 名索引渠道，将 O(R * P) 双重循环降为 O(R + P)
-    providers_by_name: Dict[str, List[Dict[str, Any]]] = {}
-    for p in config['providers']:
-        providers_by_name.setdefault(p['provider'], []).append(p)
+    providers_by_name = (
+        _providers_by_name
+        if _providers_by_name is not None
+        else _index_providers_by_name(config["providers"])
+    )
     from core.auth import resolve_api_key_index
+    local_base_url: Optional[str] = None
     
     for item in provider_rules:
         if "/" not in item:
@@ -488,10 +520,12 @@ def get_provider_list(
                     local_groups = [local_groups] if local_groups else ["default"]
                 if not isinstance(local_groups, list) or not local_groups:
                     local_groups = ["default"]
+                if local_base_url is None:
+                    local_base_url = _get_local_loopback_base_url()
 
                 provider_list.append({
                     "provider": provider_name,
-                    "base_url": "http://127.0.0.1:8000/v1/chat/completions",
+                    "base_url": local_base_url,
                     "model": [{request_model: request_model}],
                     "tools": True,
                     "_model_dict_cache": {request_model: request_model},
@@ -533,7 +567,7 @@ def get_provider_list(
                         # 修改原因：pool_sharing 通过带前缀规则命中，但下游请求仍使用用户传入的无前缀模型名。
                         # 修改方式：provider.model 按 {上游原始名: 用户请求名} 构造，缓存按 {用户请求名: 上游原始名} 注入。
                         # 目的：用户看到 deepseek-chat 不变，实际发送给上游的仍是带前缀渠道配置中的原始模型。
-                        shared_model_dict = dict(get_model_dict(provider))
+                        shared_model_dict = dict(model_dict)
                         shared_model_dict[request_model] = model_dict[model_name_split]
                         new_provider = {
                             "provider": provider["provider"],
@@ -553,7 +587,7 @@ def get_provider_list(
                             "groups": provider.get("groups", ["default"]),
                         }
                         provider_list.append(new_provider)
-                    elif request_model in model_dict.keys() and model_name_split == request_model:
+                    elif request_model in model_dict and model_name_split == request_model:
                         new_provider = {
                             "provider": provider["provider"],
                             "base_url": provider.get("base_url", ""),
@@ -561,7 +595,7 @@ def get_provider_list(
                             "model": [{model_dict[model_name_split]: request_model}],
                             "preferences": provider.get("preferences", {}),
                             "tools": provider.get("tools", False),
-                            "_model_dict_cache": get_model_dict(provider),
+                            "_model_dict_cache": model_dict,
                             "project_id": provider.get("project_id", None),
                             "private_key": provider.get("private_key", None),
                             "client_email": provider.get("client_email", None),
@@ -639,13 +673,40 @@ async def _get_matching_providers_for_key(
     if (skip_virtual or _skip_virtual) and not _is_virtual_model_authorized(request_model, config, api_index):
         return []
 
-    provider_rules = []
+    providers_cfg = config.get("providers") or []
+    use_default_rules = get_provider_rules is _default_get_provider_rules
+    use_default_list = get_provider_list is _default_get_provider_list
+    providers_by_name = (
+        _index_providers_by_name(providers_cfg)
+        if (use_default_rules or use_default_list)
+        else None
+    )
+    provider_rules: List[str] = []
+    seen_rules: Set[str] = set()
 
     for model_rule in config['api_keys'][api_index]['model']:
-        provider_rules.extend(await get_provider_rules(model_rule, config, request_model, app))
+        if use_default_rules:
+            matched_rules = await get_provider_rules(
+                model_rule, config, request_model, app, _providers_by_name=providers_by_name
+            )
+        else:
+            matched_rules = await get_provider_rules(model_rule, config, request_model, app)
+        for rule in matched_rules:
+            if rule not in seen_rules:
+                seen_rules.add(rule)
+                provider_rules.append(rule)
     
-    provider_list = get_provider_list(provider_rules, config, request_model, app)
+    if use_default_list:
+        provider_list = get_provider_list(
+            provider_rules, config, request_model, app, _providers_by_name=providers_by_name
+        )
+    else:
+        provider_list = get_provider_list(provider_rules, config, request_model, app)
     return _filter_provider_list(provider_list, request_model, config, api_index)
+
+
+_default_get_provider_rules = get_provider_rules
+_default_get_provider_list = get_provider_list
 
 
 async def get_matching_providers(

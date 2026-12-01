@@ -7,6 +7,7 @@
 - API 网关的用户侧依旧支持 API Key。
 """
 
+import asyncio
 import os
 import time
 from collections import defaultdict
@@ -18,7 +19,7 @@ from pydantic import BaseModel, Field
 from core.auth import verify_admin_api_key
 from core.initialization import ensure_initialized, get_admin_user
 from core.jwt_utils import issue_jwt, decode_jwt
-from core.security import verify_password
+from core.security import verify_password, verify_user_credentials
 from routes.deps import rate_limit_dependency, get_app
 from db import DISABLE_DATABASE, async_session_scope, AdminUser, DB_TYPE
 
@@ -106,11 +107,14 @@ async def login(request: Request = None, payload: LoginRequest = Body(...)):
     if admin_user is None:
         raise HTTPException(status_code=404, detail="Admin user not initialized. Please visit /setup.")
 
-    if admin_user.username != payload.username:
-        _record_login_failure(client_ip)
-        raise HTTPException(status_code=403, detail="Invalid username or password")
-
-    if not verify_password(payload.password, admin_user.password_hash):
+    cred_ok = await asyncio.to_thread(
+        verify_user_credentials,
+        admin_user.username,
+        admin_user.password_hash,
+        payload.username,
+        payload.password,
+    )
+    if not cred_ok:
         _record_login_failure(client_ip)
         raise HTTPException(status_code=403, detail="Invalid username or password")
 

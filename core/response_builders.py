@@ -357,9 +357,21 @@ async def generate_no_stream_response(timestamp, model, content=None, tools_id=N
 
     return json_data
 
+MAX_IMAGE_PIXELS = 64_000_000
+_MAX_AST_FALLBACK_CHARS = 65536
+
+
+def _ensure_safe_image_dimensions(img: Image.Image) -> None:
+    width = int(getattr(img, "width", 0) or 0)
+    height = int(getattr(img, "height", 0) or 0)
+    if width <= 0 or height <= 0 or width * height > MAX_IMAGE_PIXELS:
+        raise ValueError(f"Image dimensions exceed safety limit ({width}x{height})")
+
+
 def get_image_format(file_content: bytes):
     try:
         with Image.open(io.BytesIO(file_content)) as img:
+            _ensure_safe_image_dimensions(img)
             img_format = (img.format or "").lower()
         return img_format or None
     except Exception:
@@ -368,7 +380,7 @@ def get_image_format(file_content: bytes):
 def encode_image(file_content: bytes):
     img_format = get_image_format(file_content)
     if not img_format:
-        raise ValueError("无法识别的图片格式")
+        raise ValueError("无法识别的图片格式或图片尺寸超出安全上限")
     base64_encoded = base64.b64encode(file_content).decode('utf-8')
 
     if img_format == 'png':
@@ -385,8 +397,10 @@ async def get_image_from_url(url):
     except HTTPException:
         raise
     except Exception as e:
-        logger.error(f"获取 URL 时发生错误: {url}: {e}")
-        raise HTTPException(status_code=400, detail=f"无法从 URL 获取内容: {url}")
+        from .utils import scrub_sensitive_error_text
+        safe_url = scrub_sensitive_error_text(str(url))[:200]
+        logger.error(f"获取 URL 时发生错误: {safe_url}: {scrub_sensitive_error_text(str(e))}")
+        raise HTTPException(status_code=400, detail=f"无法从 URL 获取内容: {safe_url}")
 
 async def get_encode_image(image_url):
     file_content = await get_image_from_url(image_url)
@@ -397,6 +411,7 @@ async def get_encode_image(image_url):
 def convert_webp_base64_to_png(base64_image: str) -> tuple[str, str]:
     image_data = base64.b64decode(extract_base64_data(base64_image))
     with Image.open(io.BytesIO(image_data)) as image:
+        _ensure_safe_image_dimensions(image)
         png_buffer = io.BytesIO()
         image.save(png_buffer, format="PNG")
     png_base64 = base64.b64encode(png_buffer.getvalue()).decode('utf-8')
@@ -423,6 +438,7 @@ def prepare_image_for_upload(base64_image: str, max_size_mb: float) -> dict:
 
     image_bytes = base64.b64decode(base64_data)
     with Image.open(io.BytesIO(image_bytes)) as img:
+        _ensure_safe_image_dimensions(img)
         scale = (max_size_mb / image_size_mb) ** 0.5
         new_width = max(1, int(img.width * scale))
         new_height = max(1, int(img.height * scale))
@@ -484,27 +500,20 @@ async def get_base64_image(image_url: str) -> tuple[str, str]:
 
 def parse_json_safely(json_str):
     """
-    尝试解析JSON字符串，先使用ast.literal_eval，失败则使用json.loads
-
-    Args:
-        json_str: 要解析的JSON字符串
-
-    Returns:
-        解析后的Python对象
-
-    Raises:
-        Exception: 当两种方法都失败时抛出异常
+    尝试解析 JSON 字符串：优先使用高性能 json.loads，失败时对有界输入回退至 ast.literal_eval。
     """
+    if not isinstance(json_str, str):
+        raise ValueError(f"无法解析非字符串 JSON 输入: {type(json_str).__name__}")
     try:
-        # 首先尝试使用ast.literal_eval解析
-        return ast.literal_eval(json_str)
-    except (SyntaxError, ValueError):
-        try:
-            # 如果失败，尝试使用json.loads解析
-            return json.loads(json_str, strict=False)
-        except json.JSONDecodeError as e:
-            # 两种方法都失败，抛出异常
-            raise Exception(f"无法解析JSON字符串: {e}, {json_str}")
+        return json.loads(json_str, strict=False)
+    except json.JSONDecodeError as json_err:
+        if len(json_str) <= _MAX_AST_FALLBACK_CHARS:
+            try:
+                return ast.literal_eval(json_str)
+            except (SyntaxError, ValueError, RecursionError, MemoryError):
+                pass
+        preview = json_str[:200] + "..." if len(json_str) > 200 else json_str
+        raise ValueError(f"无法解析JSON字符串: {json_err}, {preview}")
 
 async def upload_image_to_0x0st(base64_image: str, max_size_mb: float = 10.0):
     """

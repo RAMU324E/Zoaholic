@@ -11,6 +11,7 @@ from fastapi import Depends, HTTPException, Request
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 
 from core.ip_blacklist import (
+    extract_client_ip,
     get_client_ip_from_request_info,
     is_global_ip_blocked,
     is_key_ip_blocked,
@@ -23,6 +24,27 @@ from utils import InMemoryRateLimiter
 # 全局安全方案和速率限制器
 security = HTTPBearer(auto_error=False)  # 设置 auto_error=False 以便我们自己处理缺失的情况
 rate_limiter = InMemoryRateLimiter()
+MAX_API_TOKEN_LENGTH = 8192
+
+
+def normalize_extracted_token(raw_token: Optional[str]) -> Optional[str]:
+    """裁剪首尾空白并校验合理长度上限，避免空字符串覆盖 Bearer 或超大 Header 放大哈希开销。"""
+    if not isinstance(raw_token, str):
+        return None
+    cleaned = raw_token.strip()
+    if not cleaned or len(cleaned) > MAX_API_TOKEN_LENGTH:
+        return None
+    return cleaned
+
+
+def parse_bearer_authorization(auth_header: Optional[str]) -> Optional[str]:
+    """严格解析 Authorization: Bearer <token>，忽略 Basic 等其他认证方案并兼容多空格。"""
+    if not isinstance(auth_header, str):
+        return None
+    scheme, sep, param = auth_header.strip().partition(" ")
+    if not sep or scheme.lower() != "bearer":
+        return None
+    return normalize_extracted_token(param)
 
 
 async def _extract_token(request: Request, credentials: Optional[HTTPAuthorizationCredentials] = None) -> Optional[str]:
@@ -31,22 +53,21 @@ async def _extract_token(request: Request, credentials: Optional[HTTPAuthorizati
     1. x-api-key 头部
     2. Authorization: Bearer <token>
     """
-    # 优先使用 x-api-key
-    if request.headers.get("x-api-key"):
-        return request.headers.get("x-api-key")
-    
+    # 优先使用非空 x-api-key
+    x_api_key = normalize_extracted_token(request.headers.get("x-api-key"))
+    if x_api_key:
+        return x_api_key
+
     # 其次使用 Authorization Bearer
     if credentials and credentials.credentials:
-        return credentials.credentials
-    
-    # 最后尝试手动解析 Authorization 头
-    auth_header = request.headers.get("Authorization")
-    if auth_header:
-        parts = auth_header.split(" ")
-        if len(parts) > 1:
-            return parts[1]
-    
-    return None
+        scheme = getattr(credentials, "scheme", "Bearer") or "Bearer"
+        if str(scheme).lower() == "bearer":
+            cred_token = normalize_extracted_token(credentials.credentials)
+            if cred_token:
+                return cred_token
+
+    # 最后尝试手动解析 Authorization 头（仅接受 Bearer）
+    return parse_bearer_authorization(request.headers.get("Authorization"))
 
 
 _DEFAULT_UNLIMITED_RATE = [(999999, 60)]
@@ -107,7 +128,7 @@ def _resolve_admin_api_index(app) -> Optional[int]:
 
 def resolve_api_key_index(app, token: Optional[str]) -> Optional[int]:
     """O(1) 查找 token 在 app.state.api_list 中的下标，列表变更或原地修改时自动重建缓存。"""
-    if not token or app is None:
+    if not token or not isinstance(token, str) or len(token) > MAX_API_TOKEN_LENGTH or app is None:
         return None
     state = getattr(app, "state", None)
     if state is None:
@@ -157,6 +178,17 @@ def _is_admin_jwt_token(token: Optional[str]) -> bool:
         return False
 
 
+def _resolve_request_client_ip(request: Optional[Request]) -> Optional[str]:
+    """优先从中间件上下文获取客户端 IP；对于未经过 /v1 中间件的路由（如 /auth/*），回退直接解析 Request。"""
+    ip = get_client_ip_from_request_info()
+    if ip:
+        return ip
+    if request is None:
+        return None
+    client = getattr(request, "client", None)
+    return extract_client_ip(getattr(request, "headers", None), getattr(client, "host", None) or None)
+
+
 async def verify_api_key(
     request: Request,
     credentials: Optional[HTTPAuthorizationCredentials] = Depends(security),
@@ -174,7 +206,7 @@ async def verify_api_key(
     """
     await ensure_initialized(request.app)
     token = await _extract_token(request, credentials)
-    client_ip = get_client_ip_from_request_info()
+    client_ip = _resolve_request_client_ip(request)
     return authenticate_api_key_token(request.app, token, client_ip, request=request)
 
 
@@ -195,14 +227,14 @@ async def verify_admin_api_key(
     await ensure_initialized(app)
 
     token = await _extract_token(request, credentials)
-    client_ip = get_client_ip_from_request_info()
+    client_ip = _resolve_request_client_ip(request)
     if is_global_ip_blocked(app, client_ip):
         # 修改原因：管理接口同样属于请求入口，全局 IP 黑名单应覆盖管理员凭证。
         # 修改方式：在 JWT 或 admin key 校验前检查全局黑名单。
         # 目的：被全局禁止的 IP 不能绕过管理接口修改配置。
         raise_ip_blocked()
 
-    if not token:
+    if not token or not isinstance(token, str) or len(token) > MAX_API_TOKEN_LENGTH:
         raise HTTPException(status_code=403, detail="Invalid or missing credentials")
 
     # 1) 先尝试当作 JWT
@@ -211,11 +243,11 @@ async def verify_admin_api_key(
 
         if is_admin_jwt(token):
             admin_index = _resolve_admin_api_index(app)
-            if admin_index is not None and is_key_ip_blocked(app, admin_index, client_ip):
-                # 修改原因：admin JWT 会映射到配置中的 admin API Key，仍应遵守该 Key 的 IP 黑名单。
-                # 修改方式：解析出 admin API Key 下标后检查对应 Key 级黑名单。
-                # 目的：保证 JWT 管理入口与普通 API Key 管理入口遵循同一套 IP 访问控制。
-                raise_ip_blocked()
+            if admin_index is not None:
+                # 修改原因：admin JWT 映射到 admin API Key 时，除了自身黑名单，还应继承父级 Key 的 IP 黑名单策略。
+                # 修改方式：统一调用 check_key_ancestry_access(..., admin_jwt=True)，豁免 Key 禁用开关但完整检查祖先链 IP 黑名单。
+                # 目的：防止子级 admin Key 绕过父级 Key 配置的 IP 访问限制。
+                check_key_ancestry_access(app, admin_index, client_ip, admin_jwt=True)
             return token
     except HTTPException:
         # 修改原因：JWT 分支中可能抛出 IP 黑名单拦截错误，不能被宽泛异常处理吞掉。
@@ -275,7 +307,7 @@ def authenticate_api_key_token(
     if is_global_ip_blocked(app, client_ip):
         raise_ip_blocked()
 
-    if not token:
+    if not token or not isinstance(token, str) or len(token) > MAX_API_TOKEN_LENGTH:
         raise HTTPException(status_code=403, detail="Invalid or missing API Key")
 
     from core.byok import (
@@ -334,7 +366,7 @@ def authenticate_admin_api_key_token(app, token: Optional[str], client_ip: Optio
     """Static admin credential only; setup recovery is the sole caller bypassing readiness."""
     if is_global_ip_blocked(app, client_ip):
         raise_ip_blocked()
-    if not token:
+    if not token or not isinstance(token, str) or len(token) > MAX_API_TOKEN_LENGTH:
         raise HTTPException(status_code=403, detail="Invalid or missing credentials")
     api_list = app.state.api_list
 

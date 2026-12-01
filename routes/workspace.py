@@ -321,6 +321,7 @@ async def workspace_write(
         raise HTTPException(status_code=413, detail=f"内容过大，最大允许 {MAX_WRITE_SIZE // 1024 // 1024}MB")
 
     if normalized == "api.yaml":
+        from routes.admin import _validate_candidate_shape
         from utils import yaml as _yaml_loader
         try:
             parsed_yaml = _yaml_loader.load(body.content)
@@ -328,6 +329,10 @@ async def workspace_write(
             raise HTTPException(status_code=400, detail=f"api.yaml YAML 语法解析失败: {e}")
         if not isinstance(parsed_yaml, dict) or not isinstance(parsed_yaml.get("providers"), list):
             raise HTTPException(status_code=400, detail="api.yaml 必须包含 providers 列表")
+        try:
+            _validate_candidate_shape(parsed_yaml)
+        except (ValueError, TypeError) as e:
+            raise HTTPException(status_code=400, detail=f"api.yaml 配置校验失败: {e}")
         if abs_path.exists():
             try:
                 old_yaml = _yaml_loader.load(abs_path.read_text(encoding="utf-8")) or {}
@@ -351,10 +356,25 @@ async def workspace_write(
         except Exception:
             pass
 
+    import tempfile
+
+    tmp_path: Optional[Path] = None
     try:
         abs_path.parent.mkdir(parents=True, exist_ok=True)
-        abs_path.write_text(body.content, encoding="utf-8")
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{abs_path.name}.", suffix=".tmp", dir=str(abs_path.parent))
+        tmp_path = Path(tmp_name)
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as tmp_file:
+            tmp_file.write(body.content)
+            tmp_file.flush()
+            os.fsync(tmp_file.fileno())
+        os.replace(str(tmp_path), str(abs_path))
+        tmp_path = None
     except OSError as e:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
         raise HTTPException(status_code=500, detail=f"写入文件失败: {e}")
 
     info = _stat_info(abs_path, normalized)

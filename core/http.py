@@ -59,6 +59,44 @@ class _ReleaseOnCloseStream(httpx.AsyncByteStream):
             self._stream = None
 
 
+_SENSITIVE_QUERY_KEYS = frozenset({
+    "key",
+    "api_key",
+    "apikey",
+    "access_token",
+    "token",
+    "auth",
+    "secret",
+    "signature",
+    "sig",
+    "x-goog-api-key",
+})
+
+
+def _sanitize_logged_url(url: httpx.URL) -> str:
+    """脱敏 URL 中的账号密码与敏感查询参数（如 Gemini ?key=...），防止泄露至出站日志缓冲区。"""
+    try:
+        if url.username or url.password:
+            url = url.copy_with(username="", password="")
+        if url.query:
+            items = url.params.multi_items()
+            if any(k.lower() in _SENSITIVE_QUERY_KEYS for k, _ in items):
+                url = url.copy_with(
+                    params=[
+                        (k, "REDACTED" if k.lower() in _SENSITIVE_QUERY_KEYS else v)
+                        for k, v in items
+                    ]
+                )
+        url_str = str(url)
+    except Exception:
+        from core.utils import scrub_sensitive_error_text
+
+        url_str = scrub_sensitive_error_text(str(url))
+    if len(url_str) > 500:
+        url_str = url_str[:500] + "..."
+    return url_str
+
+
 async def _on_response(response: httpx.Response):
     """收到响应后：记录到缓冲区"""
     if response.is_closed:
@@ -72,9 +110,7 @@ async def _on_response(response: httpx.Response):
     start = response.request.extensions.get("_trace_start")
     elapsed_ms = int((monotonic() - start) * 1000) if start else None
 
-    url_str = str(response.request.url)
-    if len(url_str) > 500:
-        url_str = url_str[:500] + "..."
+    url_str = _sanitize_logged_url(response.request.url)
 
     entry: Dict[str, Any] = {
         "id": _outbound_log_next_id,
@@ -112,16 +148,16 @@ async def _patched_async_send(self, request: httpx.Request, **kwargs):
 def _record_transport_error(request: httpx.Request, exc: Exception):
     """将传输层异常（ConnectError / ReadTimeout / TLS 等）写入缓冲区。"""
     global _outbound_log_next_id
+    from core.utils import scrub_sensitive_error_text
 
     start = request.extensions.get("_trace_start")
     elapsed_ms = int((monotonic() - start) * 1000) if start else None
 
-    url_str = str(request.url)
-    if len(url_str) > 500:
-        url_str = url_str[:500] + "..."
+    url_str = _sanitize_logged_url(request.url)
 
     error_type = type(exc).__name__
-    error_msg = str(exc)[:200] if str(exc) else error_type
+    raw_err = scrub_sensitive_error_text(str(exc)) if str(exc) else ""
+    error_msg = raw_err[:200] if raw_err else error_type
 
     entry: Dict[str, Any] = {
         "id": _outbound_log_next_id,

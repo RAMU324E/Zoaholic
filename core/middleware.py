@@ -61,42 +61,41 @@ _THREAD_OFFLOAD_BYTES = 256 * 1024
 
 
 def _decode_asgi_headers(headers: list) -> dict[str, str]:
-    return {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in headers}
+    return {
+        k.decode("latin-1", errors="ignore").lower(): v.decode("latin-1", errors="ignore")
+        for k, v in headers
+    }
 
 
 def get_api_key_from_headers(headers: list, headers_dict: Optional[dict[str, str]] = None) -> Optional[str]:
     """
     从 ASGI headers 中提取 API Key：
-    - 优先使用 x-api-key
-    - 其次解析 Authorization: Bearer <token>
+    - 优先使用非空 x-api-key
+    - 其次严格解析 Authorization: Bearer <token>
     """
-    token = None
+    from core.auth import normalize_extracted_token, parse_bearer_authorization
+
     if headers_dict is None:
         headers_dict = _decode_asgi_headers(headers)
-    
-    if headers_dict.get("x-api-key"):
-        token = headers_dict.get("x-api-key")
-    elif headers_dict.get("authorization"):
-        api_split_list = headers_dict.get("authorization").split(" ")
-        if len(api_split_list) > 1:
-            token = api_split_list[1]
-    return token
+
+    x_api_key = normalize_extracted_token(headers_dict.get("x-api-key"))
+    if x_api_key:
+        return x_api_key
+    return parse_bearer_authorization(headers_dict.get("authorization"))
 
 
 async def get_api_key(request: Request) -> Optional[str]:
     """
     从请求头中提取 API Key：
-    - 优先使用 x-api-key
-    - 其次解析 Authorization: Bearer <token>
+    - 优先使用非空 x-api-key
+    - 其次严格解析 Authorization: Bearer <token>
     """
-    token = None
-    if request.headers.get("x-api-key"):
-        token = request.headers.get("x-api-key")
-    elif request.headers.get("Authorization"):
-        api_split_list = request.headers.get("Authorization").split(" ")
-        if len(api_split_list) > 1:
-            token = api_split_list[1]
-    return token
+    from core.auth import normalize_extracted_token, parse_bearer_authorization
+
+    x_api_key = normalize_extracted_token(request.headers.get("x-api-key"))
+    if x_api_key:
+        return x_api_key
+    return parse_bearer_authorization(request.headers.get("Authorization"))
 
 
 def should_attempt_unified_request(body: Any) -> bool:
@@ -204,6 +203,10 @@ class StatsMiddleware:
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
             if scope["type"] == "websocket" and scope.get("app") is not None:
+                ws_ip = self._get_client_ip(scope, scope.get("headers", []))
+                if is_global_ip_blocked(scope["app"], ws_ip):
+                    await send({"type": "websocket.close", "code": 1008, "reason": "IP is blocked"})
+                    return
                 try:
                     await ensure_initialized(scope["app"])
                 except HTTPException:
