@@ -385,6 +385,31 @@ async def wrapped_fetch_gemini_response_stream(client, url, headers, payload, mo
     has_function_call = False
     has_image = False
     finish_reason = None
+    sse_line_buf = ""
+
+    def _inspect_sse_line(raw_line: str) -> None:
+        nonlocal total_content, total_reasoning, has_function_call, finish_reason
+        line = raw_line.strip()
+        if line.startswith("data:") and not line.endswith("[DONE]"):
+            data_part = line[5:].strip()
+            if not data_part:
+                return
+            try:
+                data = json.loads(data_part)
+                choices = data.get("choices", [])
+                if choices:
+                    delta = choices[0].get("delta", {})
+                    if "content" in delta and delta["content"]:
+                        total_content += delta["content"]
+                    if "reasoning_content" in delta and delta["reasoning_content"]:
+                        total_reasoning += delta["reasoning_content"]
+                    if "tool_calls" in delta or "function_call" in delta:
+                        has_function_call = True
+                    fr = choices[0].get("finish_reason")
+                    if fr:
+                        finish_reason = fr
+            except json.JSONDecodeError:
+                pass
     
     try:
         async for chunk in _original_stream_adapter(client, url, headers, payload, model, timeout):
@@ -396,32 +421,20 @@ async def wrapped_fetch_gemini_response_stream(client, url, headers, payload, mo
             
             collected_chunks.append(chunk)
             
-            # 解析 SSE 数据，提取内容用于空检测
+            # 解析 SSE 数据（带跨分片行缓冲，避免大体积 JSON 行被拆包漏检），提取内容用于空检测
             if isinstance(chunk, str):
-                # 检查是否有图片 URL（Gemini 流式返回的图片会被转换成 markdown）
                 if "![image](" in chunk:
                     has_image = True
-                
-                for line in chunk.split("\n"):
-                    line = line.strip()
-                    if line.startswith("data: ") and not line.endswith("[DONE]"):
-                        try:
-                            data = json.loads(line[6:])
-                            choices = data.get("choices", [])
-                            if choices:
-                                delta = choices[0].get("delta", {})
-                                if "content" in delta and delta["content"]:
-                                    total_content += delta["content"]
-                                if "reasoning_content" in delta and delta["reasoning_content"]:
-                                    total_reasoning += delta["reasoning_content"]
-                                if "tool_calls" in delta or "function_call" in delta:
-                                    has_function_call = True
-                                # 获取 finish_reason
-                                fr = choices[0].get("finish_reason")
-                                if fr:
-                                    finish_reason = fr
-                        except json.JSONDecodeError:
-                            pass
+                combined_text = sse_line_buf + chunk
+                sse_line_buf = ""
+                lines = combined_text.split("\n")
+                if not combined_text.endswith("\n"):
+                    sse_line_buf = lines.pop()
+                for line in lines:
+                    _inspect_sse_line(line)
+        if sse_line_buf:
+            _inspect_sse_line(sse_line_buf)
+            sse_line_buf = ""
             
     except Exception as e:
         logger.error(f"[gemini_empty_retry] Error collecting stream: {e}")

@@ -473,3 +473,109 @@ async def test_byok_error_records_failure_without_touching_pool(state, monkeypat
     assert state.records[0]["status_code"] == 502
     assert not state.pool.auto_disabled_info
     assert state.pool._sticky_sessions["test-client"][0] == 0
+
+
+@pytest.mark.asyncio
+async def test_passthrough_sse_split_function_call_aligned_before_interceptors(state, monkeypatch):
+    """Ported from c88ae34: large functionCall + 4KB thoughtSignature split mid-JSON across TCP chunks
+    must be reassembled on complete SSE event boundaries before response interceptors run."""
+    long_sig = "EtQZCtEZAVjVB3v" + ("A" * 4300)
+    full_event = (
+        "data: "
+        + json.dumps({
+            "candidates": [{
+                "content": {
+                    "parts": [{
+                        "functionCall": {"name": "nai_generate", "args": {"prompt": "1girl"}, "id": "call_1"},
+                        "thoughtSignature": long_sig,
+                    }],
+                    "role": "model",
+                }
+            }]
+        })
+        + "\r\n\r\n"
+    )
+    stop_event = (
+        "data: "
+        + json.dumps({
+            "candidates": [{"content": {"parts": [{"text": ""}], "role": "model"}, "finishReason": "STOP"}]
+        })
+        + "\r\n\r\n"
+    )
+
+    class SplitSseBody(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            raw = (full_event + stop_event).encode("utf-8")
+            yield raw[:975]
+            await asyncio.sleep(0)
+            yield raw[975:2600]
+            await asyncio.sleep(0)
+            yield raw[2600:]
+
+    seen_interceptor_chunks: list[str] = []
+
+    async def spy_interceptors(chunk, *args, **kwargs):
+        seen_interceptor_chunks.append(chunk)
+        return chunk
+
+    monkeypatch.setattr("core.passthrough._apply_response_path_interceptors", spy_interceptors)
+
+    async def upstream(request):
+        return httpx.Response(200, stream=SplitSseBody(), headers={"content-type": "text/event-stream"})
+
+    token = request_info.set(state.info)
+    try:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as client:
+            chunks = [
+                c
+                async for c in _fetch_passthrough_stream(
+                    client,
+                    "https://generativelanguage.googleapis.com/v1beta/models/gemini-4-argon:streamGenerateContent?alt=sse",
+                    {},
+                    {"contents": []},
+                    30,
+                    engine="gemini",
+                    model="gemini-4-argon",
+                    provider=state.provider,
+                )
+            ]
+        # Every chunk delivered to response interceptors must end on a complete SSE event boundary
+        assert seen_interceptor_chunks
+        for sc in seen_interceptor_chunks:
+            assert sc.endswith(("\n\n", "\r\n\r\n"))
+        parsed = events("".join(chunks).encode("utf-8"))
+        assert len(parsed) == 2
+        assert parsed[0]["candidates"][0]["content"]["parts"][0]["functionCall"]["name"] == "nai_generate"
+    finally:
+        request_info.reset(token)
+
+
+@pytest.mark.asyncio
+async def test_truncated_non_newline_chunk_followed_by_stream_error_never_glues_same_line(state):
+    """Ported from c88ae34: if a committed stream emitted a non-newline fragment, error frame starts on a new line."""
+    state.info["dialect_id"] = "gemini"
+
+    async def broken_mid_line_source():
+        yield ": keepalive\n\n"
+        yield 'data: {"candidates": [{"thoughtSignature": "truncated_no_newline'
+        raise UpstreamStreamError({
+            "message": "This model is currently experiencing high demand.",
+            "type": "service_unavailable_error",
+            "code": 503,
+            "status_code": 503,
+            "rule_text": "503 high demand",
+        })
+
+    response = LoggingStreamingResponse(
+        broken_mid_line_source(),
+        media_type="text/event-stream",
+        current_info=state.info,
+        dialect_id="gemini",
+    )
+    _, wire = await send_response(response, asyncio.Event())
+    lines = [ln for ln in wire.decode("utf-8").splitlines() if ln.startswith("data:")]
+    assert len(lines) == 2
+    err_obj = json.loads(lines[-1][5:].strip())
+    assert err_obj["error"]["code"] == 503
+    assert "high demand" in err_obj["error"]["message"]
+
