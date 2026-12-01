@@ -518,7 +518,7 @@ async def test_passthrough_sse_split_function_call_aligned_before_interceptors(s
         seen_interceptor_chunks.append(chunk)
         return chunk
 
-    monkeypatch.setattr("core.passthrough._apply_response_path_interceptors", spy_interceptors)
+    monkeypatch.setattr("core.response._apply_response_path_interceptors", spy_interceptors)
 
     async def upstream(request):
         return httpx.Response(200, stream=SplitSseBody(), headers={"content-type": "text/event-stream"})
